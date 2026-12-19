@@ -1248,6 +1248,33 @@ class MultiAgentHubV2Tests(unittest.TestCase):
         self.assertEqual(so_cards[0]["url"], "https://www.gys.cn/boliyongzhuji/5253944370.html")
         self.assertIn("￥5.50", so_cards[0]["snippet"])
 
+    def test_finished_goods_default_piece_unit_and_verifier_unit_self_correction(self) -> None:
+        from agents.supervisor import try_fast_single_product_plan
+        from agents.verifier import _should_auto_switch_to_piece_unit
+
+        # 1. Finished goods without explicit unit ("热水壶") must default to "元/件", while raw powders default to "元/kg"
+        kettle_plan = try_fast_single_product_plan("热水壶", ["browser_1688", "public_b2b"])
+        assert kettle_plan is not None
+        self.assertEqual(kettle_plan[0]["target_unit"], "元/件")
+
+        kaolin_plan = try_fast_single_product_plan("水洗高岭土", ["browser_1688", "public_b2b"])
+        assert kaolin_plan is not None
+        self.assertEqual(kaolin_plan[0]["target_unit"], "元/kg")
+
+        # 2. Even if Supervisor guessed "元/kg", Verifier self-corrects to "元/件" when all candidates are piece-sold
+        piece_candidates = [
+            {"title": "万利达电热水壶 2.3L", "price_text": "¥15.55/件", "unit": "件", "net_weight_kg": None},
+            {"title": "美的电烧水壶家用", "price_text": "¥49.90/个", "unit": "个", "net_weight_kg": None},
+            {"title": "养生壶办公煮茶器", "price_text": "¥24.65/件", "unit": "件", "net_weight_kg": None},
+        ]
+        self.assertTrue(
+            _should_auto_switch_to_piece_unit("热水壶", [], "热水壶", "元/kg", piece_candidates)
+        )
+        # Never override when user explicitly asked for kg/吨!
+        self.assertFalse(
+            _should_auto_switch_to_piece_unit("采购 50kg 热水壶", [], "热水壶", "元/kg", piece_candidates)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

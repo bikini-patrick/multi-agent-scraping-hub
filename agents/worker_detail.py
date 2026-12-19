@@ -288,14 +288,35 @@ def inspect_offer_detail(
     sel_price = parsed.get("selected_price_cny")
     if isinstance(sel_price, (int, float)) and not isinstance(sel_price, bool) and sel_price > 0:
         enriched.price_cny = float(sel_price)
-    sel_unit = str(parsed.get("sales_unit") or enriched.unit or "件").strip()[:20]
-    enriched.unit = sel_unit
+
+    raw_sel_unit = str(parsed.get("sales_unit") or "").strip()
+    # Strip accidental "元/" or "¥/" prefix when small local LLMs echo target_unit ("元/kg") into sales_unit!
+    for pfx in ("人民币/", "RMB/", "CNY/", "元/", "¥/", "￥/"):
+        if raw_sel_unit.upper().startswith(pfx.upper()):
+            raw_sel_unit = raw_sel_unit[len(pfx) :].strip()
+    fallback_unit = native_unit or enriched.unit or "件"
+    for pfx in ("元/", "¥/", "￥/"):
+        if fallback_unit.startswith(pfx):
+            fallback_unit = fallback_unit[len(pfx) :].strip()
 
     nw = parsed.get("net_weight_kg")
     if isinstance(nw, (int, float)) and not isinstance(nw, bool) and 0 < nw <= 5000:
         enriched.net_weight_kg = float(nw)
     elif native_kg is not None:
         enriched.net_weight_kg = native_kg
+
+    # Guard against local LLM echoing "kg" as sales_unit on piece-sold items ("1件起批" / "个") without mass basis
+    moq_hint = str(parsed.get("moq") or native_moq or enriched.moq)
+    if (
+        raw_sel_unit.lower() in ("kg", "千克", "公斤")
+        and enriched.net_weight_kg is None
+        and any(pu in (fallback_unit + moq_hint) for pu in ("件", "个", "台", "把", "只", "套", "支"))
+        and not any(mu in html[:8000].lower() for mu in ("/kg", "/千克", "元/千克", "元/公斤", "计价单位：千克"))
+    ):
+        sel_unit = fallback_unit if fallback_unit not in ("", "kg") else "件"
+    else:
+        sel_unit = (raw_sel_unit or fallback_unit or "件")[:20]
+    enriched.unit = sel_unit
 
     sel_spec = str(parsed.get("selected_sku_spec") or "").strip()
     attr_summary = " ".join(f"{k}:{v}" for k, v in list(attrs.items())[:3])

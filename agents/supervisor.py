@@ -52,9 +52,99 @@ SUPERVISOR_PROMPT = """你是多智能体商品数据采集中枢的总指挥（
 
 URL_REGEX = re.compile(r"https?://[^\s,，;；\"'<>]+")
 FAST_QTY_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(吨|t|千克|公斤|kg|克|g|斤|件|个|支|套|瓶|袋|桶)",
+    r"(\d+(?:\.\d+)?)\s*(吨|t|千克|公斤|kg|克|g|斤|件|个|支|套|瓶|袋|桶|台|把|只|双|盒|箱)",
     re.IGNORECASE,
 )
+
+RAW_MATERIAL_KEYWORDS = (
+    "粉",
+    "土",
+    "砂",
+    "矿",
+    "颗粒",
+    "切片",
+    "母粒",
+    "再生料",
+    "新料",
+    "树脂",
+    "塑料",
+    "橡胶",
+    "硅胶",
+    "乳液",
+    "溶液",
+    "溶剂",
+    "原液",
+    "酸",
+    "碱",
+    "盐",
+    "氧化物",
+    "碳酸",
+    "硫酸",
+    "氯化",
+    "氢氧",
+    "硅酸",
+    "高岭",
+    "滑石",
+    "石英",
+    "长石",
+    "重钙",
+    "轻钙",
+    "炭黑",
+    "钛白",
+    "石蜡",
+    "沥青",
+    "甘油",
+    "乙醇",
+    "丙酮",
+    "甲苯",
+    "二甲苯",
+    "香精",
+    "精油",
+    "提取物",
+    "原料",
+    "辅料",
+    "助剂",
+    "添加剂",
+    "催化剂",
+    "固化剂",
+    "增塑剂",
+    "阻燃剂",
+    "分散剂",
+    "消泡剂",
+    "流平剂",
+    "偶联剂",
+    "填料",
+    "颜料",
+    "染料",
+    "色母",
+    "色粉",
+    "涂料",
+    "油墨",
+    "胶水",
+    "热熔胶",
+    "釉",
+    "熔块",
+    "坯料",
+    "瓷泥",
+    "陶泥",
+    "浆料",
+    "纤维",
+    "纱线",
+)
+
+RAW_POLYMER_RE = re.compile(
+    r"\b(?:PP|PE|HDPE|LDPE|LLDPE|PVC|ABS|PC|PA6|PA66|PET|PBT|POM|EVA|TPE|TPU|PMMA|PS|HIPS|EPS|EPT|FKM|EPDM)\b"
+    r"|(?:\d{3,5}\s*目)|(?:\d{2}(?:\.\d+)?%\s*(?:含量|纯度))",
+    re.IGNORECASE,
+)
+
+
+def infer_default_target_unit(product_text: str) -> str:
+    """Infer '元/kg' for bulk raw materials/chemicals/powders and '元/件' for finished goods."""
+    txt = (product_text or "").strip()
+    if any(kw in txt for kw in RAW_MATERIAL_KEYWORDS) or RAW_POLYMER_RE.search(txt):
+        return "元/kg"
+    return "元/件"
 
 
 def try_fast_single_product_plan(
@@ -69,25 +159,22 @@ def try_fast_single_product_plan(
         return None
 
     qty_val: float | None = None
-    target_unit = "元/kg"
+    explicit_unit = ""
     m_q = FAST_QTY_RE.search(clean)
     if m_q:
         raw_n = float(m_q.group(1))
         u = m_q.group(2).lower()
         if u in ("吨", "t"):
-            qty_val, target_unit = raw_n * 1000.0, "元/kg"
+            qty_val, explicit_unit = raw_n * 1000.0, "元/kg"
         elif u in ("千克", "公斤", "kg"):
-            qty_val, target_unit = raw_n, "元/kg"
+            qty_val, explicit_unit = raw_n, "元/kg"
         elif u in ("克", "g"):
-            qty_val, target_unit = raw_n / 1000.0, "元/kg"
+            qty_val, explicit_unit = raw_n / 1000.0, "元/kg"
         elif u == "斤":
-            qty_val, target_unit = raw_n * 0.5, "元/kg"
+            qty_val, explicit_unit = raw_n * 0.5, "元/kg"
         else:
-            qty_val, target_unit = raw_n, f"元/{m_q.group(2)}"
+            qty_val, explicit_unit = raw_n, f"元/{m_q.group(2)}"
         clean = (clean[: m_q.start()] + " " + clean[m_q.end() :]).strip()
-    else:
-        if any(w in clean for w in ("杯", "机", "器", "表", "灯", "仪", "瓶", "盒", "箱", "阀", "泵")):
-            target_unit = "元/件"
 
     core = re.sub(
         r"(?:计划采购|打样采购|采购|购买|询价|查询|比价|采集|对比|批发阶梯价|起订量|起批量|现货单价|报价|价格|与|的)",
@@ -98,6 +185,8 @@ def try_fast_single_product_plan(
     core = re.sub(r"\s+", " ", core).strip()
     if len(core) < 2:
         return None
+
+    target_unit = explicit_unit or infer_default_target_unit(core)
 
     parts = core.split(maxsplit=1)
     pname = parts[0] if len(parts[0]) >= 2 else core

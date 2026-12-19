@@ -81,9 +81,40 @@ def try_deterministic_unit_conversion(
         return None, ""
 
     if "件" in t_low or "个" in t_low:
-        if u in ("件", "个", "支", "台", "只", "套", ""):
-            return round(float(eff), 4), f"按单价 ¥{eff:g} 直接核定"
+        if u in ("件", "个", "支", "台", "只", "套", "把", "双", "瓶", "盒", ""):
+            return round(float(eff), 4), f"按单价 ¥{eff:g}/{u or '件'} 直接核定"
     return None, ""
+
+
+def _should_auto_switch_to_piece_unit(
+    user_request: str,
+    explicit_items: list[dict[str, Any]],
+    product_name: str,
+    target_unit: str,
+    candidates: list[dict[str, Any]],
+) -> bool:
+    """Self-correct target_unit from '元/kg' to '元/件' if user didn't request mass units and market sells by piece."""
+    if not candidates or not any(k in target_unit.lower() for k in ("kg", "千克", "公斤")):
+        return False
+    # Never override if user explicitly requested mass units in prompt or BOM table
+    if explicit_items:
+        return False
+    if re.search(r"(?:kg|千克|公斤|吨|克|斤)", user_request or "", re.IGNORECASE):
+        return False
+
+    mass_capable = 0
+    piece_only = 0
+    for c in candidates:
+        u = str(c.get("unit") or "").strip().lower().replace("元/", "")
+        pt = str(c.get("price_text") or "").lower().replace("元/kg", "")
+        comb = f"{c.get('title', '')} {c.get('spec', '')}"
+        nw = c.get("net_weight_kg") or parse_weight_kg_from_text(comb)
+        if u in ("kg", "千克", "公斤", "吨", "t", "斤", "克", "g") or (isinstance(nw, (int, float)) and nw > 0) or "/吨" in pt:
+            mass_capable += 1
+        elif u in ("件", "个", "台", "把", "只", "套", "支", "双", ""):
+            piece_only += 1
+
+    return mass_capable == 0 and piece_only >= max(2, int(len(candidates) * 0.7))
 
 
 def apply_quantity_tier(
@@ -352,6 +383,15 @@ def run_verifier(
         pqty = prod.get("purchase_qty")
         pscale = prod.get("purchase_scale", "small_wholesale")
         candidates = grouped.get(pname, [])
+
+        if _should_auto_switch_to_piece_unit(
+            state.get("user_request", ""),
+            list(state.get("explicit_items") or []),
+            pname,
+            tunit,
+            candidates,
+        ):
+            tunit = "元/件"
 
         if not candidates:
             missing_products.append(pname)
