@@ -574,18 +574,33 @@ def extract_1688_search_cards(html: str, max_items: int = 6) -> list[dict[str, A
 
         card = _climb_card_container(a)
         card_text = _clean_space(card.get_text(" ", strip=True))
-        title = _clean_space(str(a.get("title") or "") or a.get_text(" ", strip=True))
+        card_text = re.sub(r"([¥￥])\s*(\d+)\s*\.\s*(\d{1,4})", r"\1\2.\3", card_text)
+
+        t_el = card.select_one(
+            "[class*='TitleText'], [class*='offer-title'], .title, h2, h3, h4"
+        )
+        title = _clean_space(
+            str(a.get("title") or a.get("aria-label") or "")
+            or (str(t_el.get("title") or "") or t_el.get_text(" ", strip=True) if t_el else "")
+            or a.get_text(" ", strip=True)
+        )
         if len(title) < 4:
-            # Try finding explicit title element inside card
-            t_el = card.select_one("[title], .title, .offer-title, h2, h3, h4")
-            if t_el:
-                title = _clean_space(str(t_el.get("title") or "") or t_el.get_text(" ", strip=True))
-        # Strip leading price if anchor wrapped whole card
+            any_titled = card.select_one("[title]")
+            if any_titled:
+                title = _clean_space(str(any_titled.get("title") or ""))
+        # Strip leading/trailing price noise if anchor wrapped whole card
         title = re.sub(r"^[¥￥]\s*\d+(?:\.\d+)?\s*", "", title).strip()
+        title = re.split(r"\s*[¥￥]\s*\d", title, maxsplit=1)[0].strip()
         if len(title) < 4:
             continue
 
-        pm = PRICE_RE.search(card_text) or PLAIN_PRICE_RE.search(card_text)
+        p_el = card.select_one("[class*='pcPrice--'], [class*='price-num'], [class*='price']")
+        p_compact = p_el.get_text("", strip=True) if p_el else ""
+        pm = (
+            PRICE_RE.search(p_compact)
+            or PRICE_RE.search(card_text)
+            or PLAIN_PRICE_RE.search(card_text)
+        )
         if not pm:
             continue
         price_num = float(pm.group(1).replace(",", ""))
@@ -594,10 +609,30 @@ def extract_1688_search_cards(html: str, max_items: int = 6) -> list[dict[str, A
 
         moq_m = MOQ_RE.search(card_text)
         moq_str = f"{moq_m.group(1)}{moq_m.group(2)}起批" if moq_m else ""
+        if not moq_str:
+            moq_el = card.select_one("[data-testid='product-sales-or-moq'], [class*='pcMoq--']")
+            if moq_el:
+                m_txt = _clean_space(moq_el.get_text(" ", strip=True))
+                if "起" in m_txt:
+                    moq_str = m_txt[:30]
         unit_str = moq_m.group(2) if moq_m else ""
         if not unit_str:
             um = re.search(r"/\s*([袋包桶千克kg公斤吨件个支箱瓶斤]{1,2})", card_text)
             unit_str = um.group(1) if um else ""
+        if not unit_str:
+            # Infer kg/bag when industrial bulk powder/granule title explicitly specifies weight or mesh
+            wm = parse_weight_kg_from_text(title)
+            if wm and any(p in title for p in ("/袋", "/包", "/桶")):
+                unit_str = next(p for p in ("袋", "包", "桶") if f"/{p}" in title)
+
+        shop_el = card.select_one(
+            "[data-testid='product-supplier'], [class*='MerchantLine--'], [class*='company-name']"
+        )
+        shop_str = _clean_space(
+            (str(shop_el.get("title") or "") or shop_el.get_text(" ", strip=True))
+            if shop_el
+            else ""
+        )[:80]
 
         seen_ids.add(offer_id)
         results.append(
@@ -608,7 +643,7 @@ def extract_1688_search_cards(html: str, max_items: int = 6) -> list[dict[str, A
                 "unit": unit_str or "件",
                 "spec": "",
                 "moq": moq_str,
-                "shop_name": "",
+                "shop_name": shop_str,
                 "url": f"https://detail.1688.com/offer/{offer_id}.html",
                 "extraction_method": "hybrid_dom",
             }
@@ -786,6 +821,42 @@ def try_hybrid_list_extraction(
     if channel == "browser_taobao":
         return extract_taobao_search_cards(html, max_items=max_items)
     return []
+
+
+def extract_so_organic_snippets(html: str, max_cards: int = 10) -> list[dict[str, str]]:
+    """Extract clean organic search cards and direct `data-mdurl` URLs from 360 Search (`www.so.com/s`)."""
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    cards: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    for li in soup.select("li.res-list"):
+        a = li.select_one("h3 a")
+        if not a:
+            continue
+        raw_url = str(a.get("data-mdurl") or a.get("href") or "").strip()
+        url = valid_http_url(raw_url)
+        if not url or "so.com/link" in url or url in seen_urls:
+            continue
+        title = _clean_space(a.get_text(" ", strip=True))
+        if not title:
+            continue
+        for noise in li(["script", "style", "noscript", "svg"]):
+            noise.decompose()
+        snippet = _clean_space(li.get_text(" ", strip=True))
+        snippet = re.sub(r"([¥￥])\s*(\d+)\s*\.\s*(\d{1,4})", r"\1\2.\3", snippet)
+        seen_urls.add(url)
+        cards.append(
+            {
+                "title": title[:140],
+                "url": url,
+                "snippet": snippet[:360],
+            }
+        )
+        if len(cards) >= max_cards:
+            break
+    return cards
 
 
 def extract_detail_signals(html: str) -> dict[str, Any]:

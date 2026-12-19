@@ -6,16 +6,23 @@ import inspect
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 import httpx
 
+from agents.worker_browser import _matches_product_tokens
+from agents.worker_public import _clean_b2b_keyword, _infer_public_1688_card_unit
 from llm_client import LLMClient, chat_json_compat
 from schemas import RawProductOffer, SubTask, now_iso
 from tools.dom_cleaner import (
+    decode_html_bytes,
     extract_price_dense_blocks,
     html_to_compact_blocks,
     valid_http_url,
+)
+from tools.hybrid_extractors import (
+    extract_1688_search_cards,
+    extract_so_organic_snippets,
 )
 
 SEARCH_EXTRACT_PROMPT = """你是联网广域商品比价采集智能体（Worker Search Agent）。
@@ -44,10 +51,18 @@ SEARCH_EXTRACT_PROMPT = """你是联网广域商品比价采集智能体（Worke
 }"""
 
 
-def _fetch_bing_search_snippets(query: str, max_chars: int = 15000) -> str:
-    urls = [
-        f"https://www.bing.com/search?q={quote_plus(query + ' 批发 报价 价格')}&mkt=zh-CN",
-        f"https://www.so.com/s?q={quote_plus(query + ' 现货 批发 价格 报价')}",
+def _fetch_domestic_search_snippets(
+    query: str,
+    product_name: str,
+    *,
+    max_chars: int = 12000,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Collect real price-bearing search snippets & direct B2B URLs without short-circuiting on 0-price pages."""
+    kw = _clean_b2b_keyword(query, product_name)
+    search_urls = [
+        f"https://www.so.com/s?q={quote(kw + ' 价格 报价 site:gys.cn')}",
+        f"https://www.so.com/s?q={quote(kw + ' 批发 报价 价格 元')}",
+        f"https://www.bing.com/search?q={quote_plus(kw + ' 批发 报价 价格')}&mkt=zh-CN",
     ]
     headers = {
         "User-Agent": (
@@ -56,20 +71,66 @@ def _fetch_bing_search_snippets(query: str, max_chars: int = 15000) -> str:
         ),
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
-    with httpx.Client(timeout=15.0, follow_redirects=True, headers=headers) as client:
-        for u in urls:
+    collected_blocks: list[str] = []
+    fallback_1688_cards: list[dict[str, Any]] = []
+
+    with httpx.Client(
+        timeout=12.0,
+        follow_redirects=True,
+        headers=headers,
+        trust_env=False,
+    ) as client:
+        for u in search_urls:
             try:
-                resp = client.get(u)
+                req_headers = {"Referer": "https://www.so.com/"} if "so.com/" in u else None
+                resp = client.get(u, headers=req_headers)
                 if resp.status_code >= 400:
                     continue
-                cleaned = html_to_compact_blocks(
-                    resp.text, base_url=str(resp.url), max_chars=max_chars
-                )
-                if len(cleaned) >= 120:
-                    return cleaned
+                final_u = str(resp.url).lower()
+                if "captcha" in final_u or "antip" in final_u:
+                    continue
+                html_txt = decode_html_bytes(resp.content, getattr(resp, "encoding", None))
+                if "so.com/s" in final_u:
+                    cards = extract_so_organic_snippets(html_txt, max_cards=8)
+                    if cards:
+                        card_txt = "\n".join(
+                            f"- [{c['title']}]({c['url']})\n  {c['snippet']}" for c in cards
+                        )
+                        # Only accept blocks that actually contain real price digits!
+                        if extract_price_dense_blocks(card_txt, max_chars=2500):
+                            collected_blocks.append(card_txt)
+                else:
+                    cleaned = html_to_compact_blocks(
+                        html_txt, base_url=str(resp.url), max_chars=max_chars // 2
+                    )
+                    if extract_price_dense_blocks(cleaned, max_chars=2000):
+                        collected_blocks.append(cleaned)
+
+                if sum(len(b) for b in collected_blocks) >= 3200:
+                    break
             except httpx.HTTPError:
                 continue
-    return ""
+
+        # Safety net: if search engines yielded 0 price-bearing snippets, check 1688 public SEO price directory
+        if not collected_blocks:
+            gbk_hex = kw.encode("gb18030", errors="ignore").hex().upper()
+            if gbk_hex:
+                try:
+                    r1688 = client.get(f"https://www.1688.com/jiage/-{gbk_hex}.html")
+                    if r1688.status_code == 200:
+                        raw_cards = extract_1688_search_cards(
+                            decode_html_bytes(r1688.content, r1688.encoding),
+                            max_items=6,
+                        )
+                        fallback_1688_cards = [
+                            c
+                            for c in raw_cards
+                            if _matches_product_tokens(c.get("title", ""), product_name, kw)
+                        ]
+                except httpx.HTTPError:
+                    pass
+
+    return "\n\n".join(collected_blocks)[:max_chars], fallback_1688_cards
 
 
 def _match_verified_source_url(
@@ -130,68 +191,107 @@ def run_search_worker(
     qwen_key, _, _ = llm.key_store.get_provider_config("qwen")
     raw_result: dict[str, Any] = {}
     search_sources: list[dict[str, Any]] = []
+    qwen_search_succeeded = False
 
     # Use DashScope native online search ONLY when provider is 'qwen' (so 'ollama' runs 100% locally with zero API fee!)
     if provider == "qwen" and qwen_key:
-        if on_progress:
-            on_progress(f"正在发起全网实时检索：{subtask.search_query}…")
-        payload = {
-            "product_name": subtask.product_name,
-            "target_spec": subtask.target_spec,
-            "target_unit": subtask.target_unit,
-            "search_query": f"{subtask.search_query} 现货批发报价 {subtask.target_unit} 1688 百度爱采购 生意社",
-            "max_items": subtask.max_items,
-        }
-        if hasattr(llm, "qwen_search_with_sources"):
-            def _on_srcs(srcs: list[dict[str, Any]]) -> None:
-                if not on_progress:
-                    return
-                sites = list(
-                    dict.fromkeys(
-                        str(s.get("site_name") or "").strip()
-                        for s in srcs
-                        if isinstance(s, dict) and str(s.get("site_name") or "").strip()
+        try:
+            if on_progress:
+                on_progress(f"正在发起全网实时检索：{subtask.search_query}…")
+            payload = {
+                "product_name": subtask.product_name,
+                "target_spec": subtask.target_spec,
+                "target_unit": subtask.target_unit,
+                "search_query": f"{subtask.search_query} 现货批发报价 {subtask.target_unit}",
+                "max_items": subtask.max_items,
+            }
+            if hasattr(llm, "qwen_search_with_sources"):
+                def _on_srcs(srcs: list[dict[str, Any]]) -> None:
+                    if not on_progress:
+                        return
+                    sites = list(
+                        dict.fromkeys(
+                            str(s.get("site_name") or "").strip()
+                            for s in srcs
+                            if isinstance(s, dict) and str(s.get("site_name") or "").strip()
+                        )
+                    )[:4]
+                    site_hint = f"（{'、'.join(sites)}）" if sites else ""
+                    on_progress(f"已检索命中 {len(srcs)} 个网页源{site_hint}，正在流式抽取报价…")
+
+                def _on_qwen_chunk(_raw: str, preview: str) -> None:
+                    if on_progress:
+                        on_progress(preview)
+
+                qwen_fn = llm.qwen_search_with_sources
+                sig = inspect.signature(qwen_fn)
+                if "on_chunk" in sig.parameters:
+                    raw_result, search_sources = qwen_fn(
+                        SEARCH_EXTRACT_PROMPT,
+                        payload,
+                        on_chunk=_on_qwen_chunk if on_progress else None,
+                        on_sources=_on_srcs if on_progress else None,
                     )
-                )[:4]
-                site_hint = f"（{'、'.join(sites)}）" if sites else ""
-                on_progress(f"已检索命中 {len(srcs)} 个网页源{site_hint}，正在流式抽取报价…")
-
-            def _on_qwen_chunk(_raw: str, preview: str) -> None:
-                if on_progress:
-                    on_progress(preview)
-
-            qwen_fn = llm.qwen_search_with_sources
-            sig = inspect.signature(qwen_fn)
-            if "on_chunk" in sig.parameters:
-                raw_result, search_sources = qwen_fn(
+                else:
+                    raw_result, search_sources = qwen_fn(SEARCH_EXTRACT_PROMPT, payload)
+            else:
+                raw_result = chat_json_compat(
+                    llm,
                     SEARCH_EXTRACT_PROMPT,
                     payload,
-                    on_chunk=_on_qwen_chunk if on_progress else None,
-                    on_sources=_on_srcs if on_progress else None,
+                    provider="qwen",
+                    enable_search=True,
+                    on_chunk=(lambda _r, p: on_progress(p)) if on_progress else None,
                 )
-            else:
-                raw_result, search_sources = qwen_fn(SEARCH_EXTRACT_PROMPT, payload)
-        else:
-            raw_result = chat_json_compat(
-                llm,
-                SEARCH_EXTRACT_PROMPT,
-                payload,
-                provider="qwen",
-                enable_search=True,
-                on_chunk=(lambda _r, p: on_progress(p)) if on_progress else None,
-            )
-    else:
+            qwen_search_succeeded = True
+        except Exception:
+            # Fall back to domestic direct search if DashScope online search encounters a network/proxy error
+            qwen_search_succeeded = False
+
+    if not qwen_search_succeeded:
         if on_progress:
-            on_progress(f"正在抓取公开搜索引擎摘要：{subtask.search_query}…")
-        snippet_cap = 8500 if provider == "ollama" else 15000
-        snippets = _fetch_bing_search_snippets(subtask.search_query, max_chars=snippet_cap)
+            on_progress(f"正在抓取国内公开搜索与 B2B 索引：{subtask.search_query}…")
+        snippet_cap = 6500 if provider == "ollama" else 12000
+        snippets, direct_cards = _fetch_domestic_search_snippets(
+            subtask.search_query,
+            subtask.product_name,
+            max_chars=snippet_cap,
+        )
+        if not snippets and direct_cards:
+            if on_progress:
+                on_progress(f"检索命中 {len(direct_cards)} 条公开现货目录报价")
+            out_direct = []
+            for c in direct_cards[: subtask.max_items]:
+                u_fix, nw_kg = _infer_public_1688_card_unit(c, subtask.target_unit)
+                out_direct.append(
+                    RawProductOffer(
+                        task_id=subtask.task_id,
+                        product_name=subtask.product_name,
+                        channel=subtask.channel,
+                        platform_label="1688公开索引",
+                        title=c["title"],
+                        price_text=f"¥{c['price_cny']:g}/{u_fix}",
+                        price_cny=c["price_cny"],
+                        unit=u_fix,
+                        spec=f"{nw_kg:g}kg/件" if nw_kg and nw_kg > 1 else "",
+                        moq=c.get("moq", ""),
+                        net_weight_kg=nw_kg,
+                        shop_name=c.get("shop_name", ""),
+                        url=c["url"],
+                        extraction_method="hybrid_dom",
+                        raw_snippet=f"retrieved_at={now_iso()}",
+                    ).model_dump()
+                )
+            return out_direct, ""
+
         if not snippets:
-            return [], "公开搜索引擎未返回可解析内容"
+            if raw_result.get("offers") is not None and provider == "qwen" and qwen_key:
+                return [], ""
+            return [], "公开搜索引擎未返回含明确价格的摘要"
+
         if provider == "ollama":
-            snippets = extract_price_dense_blocks(snippets, max_chars=1800)
+            snippets = extract_price_dense_blocks(snippets, max_chars=2000)
             if not snippets:
-                if on_progress:
-                    on_progress("公开搜索摘要中未发现明确数字报价，已秒级跳过模型推理")
                 return [], ""
         if on_progress:
             on_progress(f"已筛出含价核心片段（{len(snippets)} 字），正在流式提取报价…")
@@ -201,6 +301,7 @@ def run_search_worker(
             "target_unit": subtask.target_unit,
             "search_page_content": snippets,
         }
+        search_sources = []
         raw_result = chat_json_compat(
             llm,
             SEARCH_EXTRACT_PROMPT,

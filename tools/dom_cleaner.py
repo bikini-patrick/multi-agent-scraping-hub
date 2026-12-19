@@ -18,10 +18,11 @@ NOISE_TAGS = (
     "header",
     "nav",
     "aside",
-    "form",
     "meta",
     "link",
 )
+
+_SPLIT_PRICE_FIX_RE = re.compile(r"([¥￥])\s*(\d+)\s*\.\s*(\d{1,4})")
 
 
 def decode_html_bytes(raw_bytes: bytes, declared_encoding: str | None = None) -> str:
@@ -74,7 +75,8 @@ def html_to_compact_blocks(
     # Inline meaningful anchor hrefs so the LLM can extract real product URLs
     seen_hrefs: set[str] = set()
     for a in soup.find_all("a", href=True):
-        raw_href = str(a.get("href") or "").strip()
+        # Prefer direct target URL attributes (e.g. 360 Search data-mdurl) over tracking redirects
+        raw_href = str(a.get("data-mdurl") or a.get("href") or "").strip()
         if not raw_href or raw_href.startswith(("javascript:", "#", "mailto:", "tel:")):
             continue
         full_url = valid_http_url(urljoin(base_url, raw_href) if base_url else raw_href)
@@ -83,7 +85,9 @@ def html_to_compact_blocks(
         # Trim tracking query bloat while keeping key IDs
         label = " ".join(a.get_text(" ", strip=True).split())
         if len(label) < 2:
-            title_attr = " ".join(str(a.get("title") or "").split())
+            title_attr = " ".join(
+                str(a.get("title") or a.get("aria-label") or "").split()
+            )
             if len(title_attr) >= 2:
                 label = title_attr
             elif any(
@@ -112,6 +116,7 @@ def html_to_compact_blocks(
     lines: list[str] = []
     for line in raw_text.splitlines():
         compact = re.sub(r"\s+", " ", line).strip()
+        compact = _SPLIT_PRICE_FIX_RE.sub(r"\1\2.\3", compact)
         if not compact:
             continue
         if lines and lines[-1] == compact:

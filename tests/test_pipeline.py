@@ -1206,6 +1206,48 @@ class MultiAgentHubV2Tests(unittest.TestCase):
         )
         self.assertAlmostEqual(up_bag, 1.8)
 
+    def test_public_b2b_split_decimal_form_preservation_and_so_mdurl(self) -> None:
+        from tools.hybrid_extractors import extract_so_organic_snippets
+
+        # 1. ASP.NET <form> body must NOT be stripped by html_to_compact_blocks
+        form_html = (
+            '<html><body><form id="form1">'
+            '<a href="https://www.gys.cn/pp/123.html">PP T30S 现货</a>'
+            "<span>报价 ¥ 0 . 45 /kg</span></form></body></html>"
+        )
+        cleaned_form = html_to_compact_blocks(form_html)
+        self.assertIn("[PP T30S 现货](https://www.gys.cn/pp/123.html)", cleaned_form)
+        self.assertIn("¥0.45", cleaned_form)
+
+        # 2. 1688 split-tag decimal price (<span>¥</span><strong>0</strong><span>.45</span>) + supplier
+        jiage_html = """
+        <article class="pcCardContainer">
+            <a aria-label="超细滑石粉1250目工业级" href="https://detail.1688.com/offer/825322900978.html">
+                <div class="pcTitleText" title="超细滑石粉1250目工业级">超细滑石粉1250目工业级</div>
+                <span class="pcPrice--zDRjSvbl"><span>¥</span><strong>0</strong><span>.45</span></span>
+                <span data-testid="product-supplier" title="灵寿县诚明矿产品加工厂">灵寿县诚明矿产品加工厂</span>
+            </a>
+        </article>
+        """
+        cards = extract_1688_search_cards(jiage_html)
+        self.assertEqual(len(cards), 1)
+        self.assertAlmostEqual(cards[0]["price_cny"], 0.45)
+        self.assertEqual(cards[0]["shop_name"], "灵寿县诚明矿产品加工厂")
+
+        # 3. 360 Search organic card parser must resolve real data-mdurl instead of so.com/link redirect
+        so_html = """
+        <ul>
+            <li class="res-list">
+                <h3><a href="https://www.so.com/link?m=xyz" data-mdurl="https://www.gys.cn/boliyongzhuji/5253944370.html">1500目陶瓷釉料透明长石粉</a></h3>
+                <div>价格：￥5.50 品牌名：源磊粉体</div>
+            </li>
+        </ul>
+        """
+        so_cards = extract_so_organic_snippets(so_html)
+        self.assertEqual(len(so_cards), 1)
+        self.assertEqual(so_cards[0]["url"], "https://www.gys.cn/boliyongzhuji/5253944370.html")
+        self.assertIn("￥5.50", so_cards[0]["snippet"])
+
 
 if __name__ == "__main__":
     unittest.main()
