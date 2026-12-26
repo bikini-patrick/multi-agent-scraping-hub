@@ -1275,6 +1275,232 @@ class MultiAgentHubV2Tests(unittest.TestCase):
             _should_auto_switch_to_piece_unit("采购 50kg 热水壶", [], "热水壶", "元/kg", piece_candidates)
         )
 
+    def test_webhook_protocols_dpapi_secrets_and_autonomous_monitor_patrol(self) -> None:
+        from datetime import datetime
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from tools.monitor_scheduler import (
+            WatchlistMonitorScheduler,
+            compute_next_run_time,
+            evaluate_item_anomalies,
+            normalize_monitor_config,
+        )
+        from tools.webhook_notifier import (
+            build_webhook_request,
+            detect_webhook_platform,
+            mask_webhook_url,
+            validate_webhook_target,
+        )
+
+        # 1. Auto-detection, URL masking, self-port SSRF guard & multi-IM signing protocols
+        self.assertEqual(
+            detect_webhook_platform("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcd123456"),
+            "wecom",
+        )
+        self.assertEqual(
+            detect_webhook_platform("https://oapi.dingtalk.com/robot/send?access_token=xyz987654"),
+            "dingtalk",
+        )
+        self.assertEqual(
+            detect_webhook_platform("https://open.feishu.cn/open-apis/bot/v2/hook/tok_secret_99"),
+            "feishu",
+        )
+        masked = mask_webhook_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=super_secret_token_8899")
+        self.assertNotIn("super_secret_token", masked)
+        self.assertIn("****8899", masked)
+
+        with self.assertRaises(ValueError):
+            validate_webhook_target("http://127.0.0.1:8790/api/settings", blocked_local_port=8790)
+
+        # DingTalk HMAC-SHA256 URL signature
+        plat_dt, url_dt, body_dt = build_webhook_request(
+            "https://oapi.dingtalk.com/robot/send?access_token=tok123",
+            title="[行情盯盘] 降价提醒",
+            markdown_body="滑石粉降价 -8%",
+            secret="SECtestsecret123",
+        )
+        self.assertEqual(plat_dt, "dingtalk")
+        self.assertIn("timestamp=", url_dt)
+        self.assertIn("sign=", url_dt)
+        self.assertEqual(body_dt["msgtype"], "markdown")
+
+        # Feishu interactive card + HMAC-SHA256 payload signature
+        plat_fs, _, body_fs = build_webhook_request(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/fs123",
+            title="[行情盯盘] 涨价预警",
+            markdown_body="PP T30S 异常涨价 +11%",
+            secret="feishu_sec_key",
+            severity="rise",
+        )
+        self.assertEqual(plat_fs, "feishu")
+        self.assertEqual(body_fs["msg_type"], "interactive")
+        self.assertEqual(body_fs["card"]["header"]["template"], "red")
+        self.assertIn("sign", body_fs)
+        self.assertIn("timestamp", body_fs)
+
+        # 2. Daily & Interval schedule calculation + Anomaly evaluation
+        now_morning = datetime.fromisoformat("2026-12-26T08:30:00+08:00")
+        cfg_daily = normalize_monitor_config({"enabled": True, "scheduleMode": "daily", "dailyTime": "09:00"})
+        nxt = compute_next_run_time(cfg_daily, now_dt=now_morning)
+        assert nxt is not None
+        self.assertEqual(nxt.hour, 9)
+        self.assertEqual(nxt.day, 26)
+
+        cfg_done_today = dict(cfg_daily, lastScheduledSlot="2026-12-26@09:00")
+        nxt_tomorrow = compute_next_run_time(cfg_done_today, now_dt=now_morning)
+        assert nxt_tomorrow is not None
+        self.assertEqual(nxt_tomorrow.day, 27)
+
+        anoms = evaluate_item_anomalies(
+            {"productName": "PP T30S", "targetUnit": "元/kg", "alertBelowPrice": 7.5},
+            {
+                "product_name": "PP T30S",
+                "target_unit": "元/kg",
+                "offer_count": 3,
+                "min_price": 7.2,
+                "mean_price": 7.4,
+                "trend": {"previous_mean": 8.0, "delta_pct": -7.5},
+                "offers": [{"title": "中石化 T30S", "shop_name": "宁波源头厂", "url": "https://detail.1688.com/offer/1.html"}],
+            },
+            cfg_daily,
+        )
+        anom_types = {a["type"] for a in anoms}
+        self.assertIn("drop", anom_types)
+        self.assertIn("target_hit", anom_types)
+
+        # 3. End-to-end patrol + DPAPI secret storage + real local HTTP Webhook receiver
+        received_webhooks: list[dict[str, Any]] = []
+
+        class MockWebhookHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length", "0"))
+                received_webhooks.append(json.loads(self.rfile.read(ln)))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"errcode": 0, "errmsg": "ok"}')
+
+        # Seed baseline price ¥8.00/kg for PP T30S so next patrol at ¥7.20/kg triggers a -10.0% drop alert!
+        self.history_store.record_summary(
+            ProductSummary(
+                product_name="PP T30S",
+                target_unit="元/kg",
+                offer_count=3,
+                min_price=7.9,
+                median_price=8.0,
+                mean_price=8.0,
+                max_price=8.1,
+            )
+        )
+        self.history_store.upsert_watchlist_item(
+            product_name="PP T30S",
+            target_unit="元/kg",
+            target_spec="注塑级",
+            purchase_qty=500,
+            alert_below_price=7.3,
+        )
+
+        def fake_patrol_runner(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            # Verify scheduled patrol ALWAYS runs headless & force_refresh!
+            self.assertTrue(kwargs.get("headless"))
+            self.assertTrue(kwargs.get("force_refresh"))
+            new_sum = ProductSummary(
+                product_name="PP T30S",
+                target_unit="元/kg",
+                offer_count=3,
+                min_price=7.1,
+                median_price=7.2,
+                mean_price=7.2,
+                max_price=7.3,
+                offers=[
+                    VerifiedOffer(
+                        product_name="PP T30S",
+                        platform_label="1688公开行情",
+                        title="中石化 PP T30S",
+                        unit_price=7.1,
+                        unit="元/kg",
+                        shop_name="茂名石化直供",
+                        url="https://detail.1688.com/offer/999.html",
+                    )
+                ],
+            )
+            self.history_store.record_summary(new_sum)
+            return {"summaries": [new_sum.model_dump()]}
+
+        with (
+            HTTPServer(("127.0.0.1", 0), MockWebhookHandler) as wh_srv,
+            HubServer(0, self.db_path, self.quotes_db, enable_scheduler=False) as srv,
+        ):
+            srv.monitor_scheduler.task_runner = fake_patrol_runner
+            wh_thread = threading.Thread(target=wh_srv.serve_forever, daemon=True)
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            wh_thread.start()
+            srv_thread.start()
+            wh_url = f"http://127.0.0.1:{wh_srv.server_port}/hook?key=secret_wh_tok_7788"
+            base = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                # Save monitor config via API
+                req_cfg = Request(
+                    base + "/api/monitor/config",
+                    data=json.dumps(
+                        {
+                            "enabled": True,
+                            "scheduleMode": "daily",
+                            "dailyTime": "09:00",
+                            "dropThresholdPct": 5.0,
+                            "riseThresholdPct": 8.0,
+                            "notifyMode": "anomaly_only",
+                            "webhookPlatform": "wecom",
+                            "webhookUrl": wh_url,
+                        }
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(req_cfg, timeout=5) as rc:
+                    cfg_res = json.loads(rc.read())
+                self.assertTrue(cfg_res["ok"])
+                self.assertTrue(cfg_res["monitor"]["webhookConfigured"])
+                self.assertNotIn("secret_wh_tok_7788", cfg_res["monitor"]["webhookMasked"])
+
+                # Verify DPAPI encryption on disk: plaintext webhook token must NOT exist in SQLite bytes!
+                self.assertNotIn(b"secret_wh_tok_7788", self.db_path.read_bytes())
+
+                # Test 1-click test-webhook endpoint
+                req_test = Request(
+                    base + "/api/monitor/test-webhook",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(req_test, timeout=5) as rt:
+                    test_res = json.loads(rt.read())
+                self.assertTrue(test_res["ok"])
+                self.assertEqual(len(received_webhooks), 1)
+
+                # Trigger synchronous patrol run -> detects -10% drop & <=7.3 target hit -> pushes WeCom markdown!
+                req_run = Request(
+                    base + "/api/monitor/run-now",
+                    data=json.dumps({"sync": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(req_run, timeout=10) as rr:
+                    run_res = json.loads(rr.read())
+                self.assertTrue(run_res["ok"])
+                self.assertEqual(run_res["run"]["checkedCount"], 1)
+                self.assertEqual(run_res["run"]["anomalyCount"], 2)
+                self.assertTrue(run_res["run"]["notified"])
+                self.assertEqual(len(received_webhooks), 2)
+                pushed_md = received_webhooks[1]["markdown"]["content"]
+                self.assertIn("PP T30S", pushed_md)
+                self.assertIn("-10.0%", pushed_md)
+                self.assertIn("https://detail.1688.com/offer/999.html", pushed_md)
+            finally:
+                srv.shutdown()
+                wh_srv.shutdown()
+                srv_thread.join()
+                wh_thread.join()
+
 
 if __name__ == "__main__":
     unittest.main()

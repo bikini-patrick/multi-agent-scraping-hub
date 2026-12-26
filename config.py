@@ -120,9 +120,9 @@ class HubKeyStore:
             }
 
     def save_prefs(self, prefs: dict[str, str]) -> None:
-        allowed = {"ollama_base_url", "ollama_model"}
+        allowed = {"ollama_base_url", "ollama_model", "monitor_config_json"}
         rows = [
-            (k, str(v).strip()[:300])
+            (k, str(v).strip()[:4000])
             for k, v in prefs.items()
             if k in allowed and isinstance(v, str) and str(v).strip()
         ]
@@ -132,6 +132,45 @@ class HubKeyStore:
                     "INSERT OR REPLACE INTO hub_prefs (pref_key, pref_val) VALUES (?, ?)",
                     rows,
                 )
+
+    def save_secret(self, secret_name: str, value: str) -> None:
+        """Encrypt and persist a sensitive secret (such as a Webhook URL or signing key) via Windows DPAPI."""
+        allowed_secrets = {"monitor_webhook_url", "monitor_webhook_secret"}
+        if secret_name not in allowed_secrets:
+            raise ValueError(f"不支持的密钥项: {secret_name}")
+        cleaned = (value or "").strip()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if not cleaned:
+                db.execute("DELETE FROM api_keys WHERE provider=?", (secret_name,))
+                return
+            if len(cleaned) > 2048:
+                raise ValueError(f"{secret_name} 长度超出限制")
+            enc = _dpapi_transform(cleaned.encode("utf-8"), decrypt=False)
+            db.execute(
+                "INSERT OR REPLACE INTO api_keys (provider, encrypted) VALUES (?, ?)",
+                (secret_name, enc),
+            )
+
+    def load_secret(self, secret_name: str) -> str:
+        """Load and decrypt a DPAPI-protected secret."""
+        env_map = {
+            "monitor_webhook_url": "HUB_WEBHOOK_URL",
+            "monitor_webhook_secret": "HUB_WEBHOOK_SECRET",
+        }
+        val = os.getenv(env_map.get(secret_name, ""), "").strip()
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT encrypted FROM api_keys WHERE provider=?",
+                (secret_name,),
+            ).fetchone()
+        if row and row[0]:
+            try:
+                dec = _dpapi_transform(row[0], decrypt=True).decode("utf-8").strip()
+                if dec:
+                    val = dec
+            except (OSError, UnicodeDecodeError) as exc:
+                log.warning("Failed to decrypt secret %s: %s", secret_name, exc)
+        return val
 
     def load_all(self) -> dict[str, str]:
         keys: dict[str, str] = {}
@@ -143,6 +182,8 @@ class HubKeyStore:
             for provider, blob in db.execute(
                 "SELECT provider, encrypted FROM api_keys"
             ):
+                if provider not in PROVIDERS:
+                    continue
                 try:
                     val = _dpapi_transform(blob, decrypt=True).decode("ascii").strip()
                     if val:

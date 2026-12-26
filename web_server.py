@@ -25,6 +25,7 @@ from schemas import CHANNEL_NAMES
 from storage_hub import QuoteHistoryStore
 from tools.bom_importer import parse_bom_payload
 from tools.browser_pool import find_local_chromium_binary, get_shared_browser_pool
+from tools.monitor_scheduler import WatchlistMonitorScheduler
 
 STATIC_DIR = HUB_DIR / "static"
 
@@ -45,6 +46,8 @@ class HubServer(ThreadingHTTPServer):
         port: int,
         data_db: Path | None = None,
         quotes_db: Path | None = None,
+        *,
+        enable_scheduler: bool = True,
     ) -> None:
         self.key_store = HubKeyStore(data_db)
         default_quotes_db = (
@@ -54,8 +57,19 @@ class HubServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.pending_gates: dict[str, GateWaiter] = {}
         super().__init__(("127.0.0.1", port), HubHandler)
+        self.monitor_scheduler = WatchlistMonitorScheduler(
+            self.key_store,
+            self.history_store,
+            port_getter=lambda: self.server_port,
+        )
+        if enable_scheduler:
+            self.monitor_scheduler.start()
 
     def server_close(self) -> None:
+        try:
+            self.monitor_scheduler.stop()
+        except Exception:
+            pass
         try:
             get_shared_browser_pool().close(force=True)
         except Exception:
@@ -90,6 +104,7 @@ class HubServer(ThreadingHTTPServer):
         snapshots = self.history_store.list_recent_snapshots(limit=50)
         watchlist = self.history_store.list_watchlist_with_trends(history_points=5)
         batch_jobs = self.history_store.list_batch_jobs(limit=10)
+        mon_status = self.monitor_scheduler.get_status()
         sessions = get_shared_browser_pool().get_login_statuses(ensure_open=False)
         configured = {p: bool(keys.get(p)) for p in PROVIDERS}
         configured["ollama"] = bool(ollama_info["online"])
@@ -104,6 +119,13 @@ class HubServer(ThreadingHTTPServer):
             "browserDetected": bool(find_local_chromium_binary()),
             "cachedCount": len(snapshots),
             "watchlistCount": len(watchlist),
+            "monitor": {
+                "enabled": bool(mon_status["config"].get("enabled")),
+                "running": bool(mon_status["running"]),
+                "nextRunAt": mon_status["nextRunAt"],
+                "latestAnomalyCount": mon_status["latestAnomalyCount"],
+                "webhookConfigured": mon_status["webhookConfigured"],
+            },
             "batchJobs": batch_jobs,
             "browserSessions": sessions,
         }
@@ -221,9 +243,12 @@ class HubHandler(BaseHTTPRequestHandler):
                 {
                     "items": self.server.history_store.list_watchlist_with_trends(
                         history_points=20
-                    )
+                    ),
+                    "monitor": self.server.monitor_scheduler.get_status(),
                 },
             )
+        elif route == "/api/monitor/status":
+            self._send_json(200, self.server.monitor_scheduler.get_status())
         elif route in ("/api/history", "/api/v1/history"):
             prod = (query_params.get("product") or [""])[0]
             self._send_json(
@@ -300,6 +325,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     target_unit=str(data.get("targetUnit") or data.get("unit") or "元/kg"),
                     target_spec=str(data.get("targetSpec") or data.get("spec") or ""),
                     purchase_qty=data.get("purchaseQty") if data.get("purchaseQty") is not None else data.get("quantity"),
+                    alert_below_price=data.get("alertBelowPrice"),
                 )
                 self._send_json(
                     200,
@@ -307,8 +333,40 @@ class HubHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "item": item,
                         "items": self.server.history_store.list_watchlist_with_trends(history_points=20),
+                        "monitor": self.server.monitor_scheduler.get_status(),
                     },
                 )
+            elif self.path == "/api/monitor/config":
+                mon = self.server.monitor_scheduler.save_config(data)
+                self._send_json(200, {"ok": True, "monitor": mon})
+            elif self.path == "/api/monitor/test-webhook":
+                res = self.server.monitor_scheduler.send_test_webhook(data)
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif self.path == "/api/monitor/run-now":
+                if data.get("sync"):
+                    run_rec = self.server.monitor_scheduler.run_patrol_sync(
+                        trigger_type="manual"
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "run": run_rec,
+                            "monitor": self.server.monitor_scheduler.get_status(),
+                        },
+                    )
+                else:
+                    started, msg = self.server.monitor_scheduler.trigger_async(
+                        trigger_type="manual"
+                    )
+                    self._send_json(
+                        200 if started else 409,
+                        {
+                            "ok": started,
+                            "message": msg,
+                            "monitor": self.server.monitor_scheduler.get_status(),
+                        },
+                    )
             elif self.path == "/api/watchlist/remove":
                 wid = int(data.get("id") or 0)
                 if wid <= 0:

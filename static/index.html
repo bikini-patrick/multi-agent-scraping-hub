@@ -932,7 +932,7 @@
         }
         .watch-add-bar {
             display: grid;
-            grid-template-columns: 1.4fr 1.1fr 0.7fr 0.7fr auto;
+            grid-template-columns: 1.3fr 1fr 0.65fr 0.75fr 0.65fr auto;
             gap: 7px;
             margin-bottom: 14px;
             padding: 10px 12px;
@@ -942,6 +942,60 @@
         }
         @media (max-width: 680px) {
             .watch-add-bar { grid-template-columns: 1fr 1fr; }
+        }
+
+        /* Autonomous Patrol & Webhook Alert Bar inside Watchlist Modal */
+        .monitor-bar {
+            border: 1px solid var(--border-strong);
+            border-radius: var(--radius-md);
+            background: #f8fafc;
+            margin-bottom: 12px;
+            overflow: hidden;
+        }
+        .monitor-bar-head {
+            padding: 10px 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .monitor-drawer {
+            display: none;
+            padding: 13px 14px 14px;
+            background: #ffffff;
+            border-top: 1px solid var(--border);
+            gap: 12px;
+        }
+        .monitor-drawer.open { display: grid; }
+        .monitor-grid-2 {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+        .monitor-grid-3 {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1.2fr;
+            gap: 10px;
+        }
+        @media (max-width: 680px) {
+            .monitor-grid-2, .monitor-grid-3 { grid-template-columns: 1fr; }
+        }
+        .mon-field label {
+            display: block;
+            font-size: 11.5px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin-bottom: 4px;
+        }
+        .patrol-run-card {
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            padding: 10px 12px;
+            background: #fff;
+            font-size: 12px;
+            display: grid;
+            gap: 5px;
         }
 
         .toast-box { position: fixed; bottom: 20px; right: 20px; z-index: 60; display: grid; gap: 8px; pointer-events: none; }
@@ -964,7 +1018,9 @@
         </div>
         <div class="nav-actions">
             <button class="btn-ghost tabular" onclick="openWatchlistModal()">
+                <span id="watchAutoDot" class="status-dot" style="display:none;"></span>
                 行情盯盘 (<span id="watchBadge">0</span>)
+                <span id="watchAlertPill" class="tag tag-amber tabular" style="display:none; height:18px; padding:0 5px; font-size:10.5px;"></span>
             </button>
             <button class="btn-ghost tabular" onclick="openHistoryModal()">
                 历史缓存 (<span id="cacheBadge">0</span>)
@@ -1403,18 +1459,138 @@
 <div id="watchlistModal" class="backdrop" onclick="if(event.target===this)closeWatchlistModal()">
     <div class="modal xl">
         <div class="modal-head">
-            <h3>重点原料常驻盯盘看板 & 历史价格曲线</h3>
+            <h3>重点原料常驻盯盘看板 & 无人值守预警</h3>
             <div style="display:flex; gap:8px; align-items:center;">
+                <button class="btn-subtle" style="height:30px; font-size:12px;" id="silentPatrolBtn" onclick="triggerSilentPatrolNow()">
+                    后台静默巡检
+                </button>
                 <button class="btn-primary" style="height:30px; font-size:12px;" id="refreshWatchBtn" onclick="refreshAllWatchlistQuotes()">
-                    ↻ 一键刷新全部今日行情
+                    ↻ 前台流式刷新
                 </button>
                 <button class="btn-ghost" onclick="closeWatchlistModal()">关闭</button>
             </div>
         </div>
+
+        <!-- Autonomous Scheduled Patrol & Webhook Alert Bar -->
+        <div class="monitor-bar">
+            <div class="monitor-bar-head">
+                <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:12.5px;">
+                    <strong>无人值守定时盯盘</strong>
+                    <span id="monStatusBadge" class="tag tag-neutral">未开启</span>
+                    <span id="monNextRunText" class="tabular" style="font-size:11.5px; color:var(--text-muted);"></span>
+                </div>
+                <button type="button" class="btn-subtle" style="height:27px; font-size:11.5px;" onclick="toggleMonitorDrawer()">
+                    定时与推送设置 ▾
+                </button>
+            </div>
+
+            <div id="monitorDrawer" class="monitor-drawer">
+                <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-bottom:8px; border-bottom:1px solid var(--border);">
+                    <label class="adv-check" style="font-weight:600; color:var(--text); font-size:12.5px;">
+                        <input type="checkbox" id="monEnabledToggle">
+                        启用后台无人值守定时自动巡检（全程无头静默运行，不打断前台工作）
+                    </label>
+                    <label class="adv-check">
+                        <input type="checkbox" id="monDeepDetailToggle" checked>
+                        巡检时深采详情页 SKU 与阶梯价
+                    </label>
+                </div>
+
+                <div class="monitor-grid-3">
+                    <div class="mon-field">
+                        <label for="monScheduleMode">巡检周期模式</label>
+                        <select id="monScheduleMode" class="bom-edit-input" onchange="syncMonitorScheduleInputs()">
+                            <option value="daily">每日固定时间巡检</option>
+                            <option value="interval">按固定间隔小时巡检</option>
+                        </select>
+                    </div>
+                    <div class="mon-field" id="monDailyTimeWrap">
+                        <label for="monDailyTime">每日执行时间（本机时间）</label>
+                        <input id="monDailyTime" type="time" class="bom-edit-input tabular" value="09:00">
+                    </div>
+                    <div class="mon-field" id="monIntervalWrap" style="display:none;">
+                        <label for="monIntervalHours">巡检间隔（小时）</label>
+                        <input id="monIntervalHours" type="number" min="0.5" max="168" step="0.5" class="bom-edit-input tabular" value="12">
+                    </div>
+                    <div class="mon-field">
+                        <label for="monProviderSelect">巡检驱动模型</label>
+                        <select id="monProviderSelect" class="bom-edit-input">
+                            <option value="auto">自动优选已配置模型</option>
+                            <option value="qwen">通义千问 Qwen</option>
+                            <option value="ollama">Ollama 局域网/本地</option>
+                            <option value="deepseek">DeepSeek</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="mon-field">
+                    <label>后台静默巡检参与渠道</label>
+                    <div style="display:flex; flex-wrap:wrap; gap:12px; margin-top:2px;">
+                        <label class="adv-check"><input type="checkbox" name="mon_channel" value="search_grounding" checked>联网检索</label>
+                        <label class="adv-check"><input type="checkbox" name="mon_channel" value="public_b2b" checked>公开行情</label>
+                        <label class="adv-check"><input type="checkbox" name="mon_channel" value="browser_1688">1688 (复用已存登录)</label>
+                        <label class="adv-check"><input type="checkbox" name="mon_channel" value="browser_jd">京东</label>
+                        <label class="adv-check"><input type="checkbox" name="mon_channel" value="browser_taobao">淘宝 (复用已存登录)</label>
+                    </div>
+                </div>
+
+                <div class="monitor-grid-3">
+                    <div class="mon-field">
+                        <label for="monDropPct">📉 降价抄底提醒阈值 (%)</label>
+                        <input id="monDropPct" type="number" min="0.5" max="99" step="0.5" class="bom-edit-input tabular" value="5">
+                    </div>
+                    <div class="mon-field">
+                        <label for="monRisePct">📈 异常涨价预警阈值 (%)</label>
+                        <input id="monRisePct" type="number" min="0.5" max="200" step="0.5" class="bom-edit-input tabular" value="8">
+                    </div>
+                    <div class="mon-field">
+                        <label for="monNotifyMode">Webhook 推送触发策略</label>
+                        <select id="monNotifyMode" class="bom-edit-input">
+                            <option value="anomaly_only">仅触发涨跌阈值或目标价时推送</option>
+                            <option value="always_digest">每次巡检均推送行情日报</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="monitor-grid-2">
+                    <div class="mon-field">
+                        <label for="monWebhookPlatform">推送机器人平台（DPAPI 加密存储）</label>
+                        <select id="monWebhookPlatform" class="bom-edit-input">
+                            <option value="auto">自动识别（企微 / 钉钉 / 飞书 / 自定义）</option>
+                            <option value="wecom">企业微信群机器人</option>
+                            <option value="dingtalk">钉钉群机器人</option>
+                            <option value="feishu">飞书群机器人（互动卡片）</option>
+                            <option value="custom">自定义 JSON Webhook</option>
+                        </select>
+                    </div>
+                    <div class="mon-field">
+                        <label for="monWebhookSecret">加签密钥（钉钉 SEC... / 飞书签名密钥，无则留空）</label>
+                        <input id="monWebhookSecret" type="password" class="bom-edit-input" placeholder="未设置加签可留空">
+                    </div>
+                </div>
+
+                <div class="mon-field">
+                    <label for="monWebhookUrl">Webhook 地址 <span id="monWebhookSavedHint" style="font-weight:400; color:var(--accent);"></span></label>
+                    <div style="display:flex; gap:7px; flex-wrap:wrap;">
+                        <input id="monWebhookUrl" type="password" class="bom-edit-input" style="flex:1; min-width:240px;"
+                            placeholder="粘贴企业微信 / 钉钉 / 飞书机器人 Webhook URL">
+                        <button type="button" class="btn-subtle" style="height:29px; font-size:12px;" id="testWebhookBtn" onclick="sendTestWebhook()">发送测试推送</button>
+                        <button type="button" class="btn-ghost" style="height:29px; font-size:12px; color:#dc2626; display:none;" id="clearWebhookBtn" onclick="clearSavedWebhook()">清除地址</button>
+                    </div>
+                </div>
+
+                <div style="display:flex; justify-content:flex-end; gap:8px; padding-top:4px;">
+                    <button type="button" class="btn-subtle" style="height:30px; font-size:12px;" onclick="toggleMonitorDrawer()">收起</button>
+                    <button type="button" class="btn-primary" style="height:30px; font-size:12px;" onclick="saveMonitorConfig()">保存自动盯盘配置</button>
+                </div>
+            </div>
+        </div>
+
         <div class="watch-add-bar">
             <input id="watchNameInput" class="bom-edit-input" placeholder="原料/商品名称（如 PP T30S）">
             <input id="watchSpecInput" class="bom-edit-input" placeholder="规格要求（如 注塑级 25kg）">
             <input id="watchQtyInput" type="number" step="any" class="bom-edit-input" placeholder="参考采购量">
+            <input id="watchAlertInput" type="number" step="any" class="bom-edit-input" placeholder="目标抄底价(选填)">
             <select id="watchUnitInput" class="bom-edit-input">
                 <option value="元/kg">元/kg</option>
                 <option value="元/件">元/件</option>
@@ -1424,6 +1600,13 @@
             <button type="button" class="btn-subtle" style="height:29px; font-size:12px;" onclick="addManualWatchItem()">+ 加入盯盘</button>
         </div>
         <div id="watchlistBox" class="history-list"></div>
+
+        <div id="monitorRunsSection" style="margin-top:16px; display:none;">
+            <div style="font-size:12.5px; font-weight:600; color:var(--text-secondary); margin-bottom:8px;">
+                最近自动巡检与异动告警记录
+            </div>
+            <div id="monitorRunsBox" class="history-list"></div>
+        </div>
     </div>
 </div>
 
@@ -1449,6 +1632,8 @@ let currentGateId = null;
 let cachedSnapshots = [];
 let watchlistItems = [];
 let watchlistKeySet = new Set();
+let monitorState = null;
+let monitorPollTimer = null;
 let draftBomItems = [];
 let recentBatchJobs = [];
 let activeBatchJobId = '';
@@ -1836,6 +2021,7 @@ async function loadSettings() {
         }
         el('cacheBadge').textContent = hubSettings.cachedCount ?? 0;
         el('watchBadge').textContent = hubSettings.watchlistCount ?? 0;
+        updateNavMonitorIndicator(hubSettings.monitor);
         recentBatchJobs = hubSettings.batchJobs || [];
         renderResumableBannerFromJobs();
         if (hubSettings.browserSessions) {
@@ -2617,20 +2803,242 @@ async function pinResultToWatchlist(summaryIdx) {
 
 async function openWatchlistModal() {
     el('watchlistModal').classList.add('open');
-    await loadWatchlistData();
+    await loadWatchlistData(true);
+    if (!monitorPollTimer) {
+        monitorPollTimer = setInterval(() => pollMonitorWhileOpen(), 3000);
+    }
 }
 
 function closeWatchlistModal() {
     el('watchlistModal').classList.remove('open');
+    if (monitorPollTimer) {
+        clearInterval(monitorPollTimer);
+        monitorPollTimer = null;
+    }
 }
 
-async function loadWatchlistData() {
+async function pollMonitorWhileOpen() {
+    if (!el('watchlistModal').classList.contains('open')) return;
+    if (!monitorState?.running) return;
+    await loadWatchlistData(false);
+}
+
+async function loadWatchlistData(populateForm = false) {
     const res = await fetch('/api/watchlist');
     const data = await res.json();
     watchlistItems = data.items || [];
     watchlistKeySet = new Set(watchlistItems.map((i) => normWatchKey(i.productName, i.targetUnit)));
     el('watchBadge').textContent = watchlistItems.length;
+    if (data.monitor) {
+        applyMonitorState(data.monitor, populateForm);
+    }
     renderWatchlistCards();
+}
+
+function updateNavMonitorIndicator(mon) {
+    if (!mon) return;
+    const dot = el('watchAutoDot');
+    const pill = el('watchAlertPill');
+    if (dot) {
+        dot.style.display = (mon.enabled || mon.running) ? 'inline-block' : 'none';
+        dot.classList.toggle('unconfigured', Boolean(mon.running));
+    }
+    if (pill) {
+        const cnt = Number(mon.latestAnomalyCount || 0);
+        pill.style.display = cnt > 0 ? 'inline-flex' : 'none';
+        if (cnt > 0) pill.textContent = `${cnt}异动`;
+    }
+}
+
+function toggleMonitorDrawer() {
+    el('monitorDrawer').classList.toggle('open');
+}
+
+function syncMonitorScheduleInputs() {
+    const isDaily = el('monScheduleMode').value === 'daily';
+    el('monDailyTimeWrap').style.display = isDaily ? 'block' : 'none';
+    el('monIntervalWrap').style.display = isDaily ? 'none' : 'block';
+}
+
+function applyMonitorState(mon, populateForm = false) {
+    monitorState = mon;
+    const cfg = mon.config || {};
+    updateNavMonitorIndicator({
+        enabled: cfg.enabled,
+        running: mon.running,
+        latestAnomalyCount: mon.latestAnomalyCount,
+    });
+
+    const badge = el('monStatusBadge');
+    const nextTxt = el('monNextRunText');
+    const patrolBtn = el('silentPatrolBtn');
+
+    if (mon.running) {
+        badge.className = 'tag tag-blue tabular';
+        badge.textContent = `巡检中 (${mon.doneCount || 0}/${mon.totalCount || 0})`;
+        nextTxt.textContent = mon.currentItem ? `正在静默核价「${mon.currentItem}」…` : '正在执行后台巡检…';
+        if (patrolBtn) patrolBtn.disabled = true;
+    } else if (cfg.enabled) {
+        badge.className = 'tag tag-green';
+        const schedDesc = cfg.scheduleMode === 'daily'
+            ? `每日 ${cfg.dailyTime}`
+            : `每 ${cfg.intervalHours} 小时`;
+        badge.textContent = `✓ 已开启 (${schedDesc})`;
+        const nextStr = mon.nextRunAt ? String(mon.nextRunAt).slice(5, 16).replace('T', ' ') : '';
+        const whStr = mon.webhookConfigured ? ` · 推送至${mon.detectedPlatformLabel}` : ' · 仅看板记录(未配Webhook)';
+        nextTxt.textContent = (nextStr ? `下次巡检 ${nextStr}` : '') + whStr;
+        if (patrolBtn) patrolBtn.disabled = false;
+    } else {
+        badge.className = 'tag tag-neutral';
+        badge.textContent = '未开启定时';
+        nextTxt.textContent = mon.webhookConfigured
+            ? `已绑定${mon.detectedPlatformLabel} (${mon.webhookMasked})`
+            : '开启后可每日定时刷新行情并通过企微/钉钉/飞书推送异动';
+        if (patrolBtn) patrolBtn.disabled = false;
+    }
+
+    el('monWebhookSavedHint').textContent = mon.webhookConfigured
+        ? `（已加密保存：${mon.webhookMasked}，留空则沿用）`
+        : '';
+    el('clearWebhookBtn').style.display = mon.webhookConfigured ? 'inline-flex' : 'none';
+    el('monWebhookSecret').placeholder = mon.hasWebhookSecret
+        ? '已保存加签密钥，留空沿用现有密钥'
+        : '未设置加签可留空';
+
+    if (populateForm) {
+        el('monEnabledToggle').checked = Boolean(cfg.enabled);
+        el('monDeepDetailToggle').checked = cfg.deepDetail !== false;
+        el('monScheduleMode').value = cfg.scheduleMode || 'daily';
+        el('monDailyTime').value = cfg.dailyTime || '09:00';
+        el('monIntervalHours').value = cfg.intervalHours ?? 12;
+        el('monProviderSelect').value = cfg.provider || 'auto';
+        el('monDropPct').value = cfg.dropThresholdPct ?? 5;
+        el('monRisePct').value = cfg.riseThresholdPct ?? 8;
+        el('monNotifyMode').value = cfg.notifyMode || 'anomaly_only';
+        el('monWebhookPlatform').value = cfg.webhookPlatform || 'auto';
+        el('monWebhookUrl').value = '';
+        el('monWebhookSecret').value = '';
+        const chSet = new Set(cfg.channels || ['search_grounding', 'public_b2b']);
+        document.querySelectorAll('input[name="mon_channel"]').forEach((cb) => {
+            cb.checked = chSet.has(cb.value);
+        });
+        syncMonitorScheduleInputs();
+    }
+
+    renderMonitorRuns(mon.runs || []);
+}
+
+function renderMonitorRuns(runs) {
+    const sec = el('monitorRunsSection');
+    const box = el('monitorRunsBox');
+    if (!runs.length) {
+        sec.style.display = 'none';
+        return;
+    }
+    sec.style.display = 'block';
+    box.innerHTML = runs.slice(0, 6).map((r) => {
+        const modeLbl = r.triggerType === 'scheduled' ? '定时巡检' : '手动静默巡检';
+        const ts = String(r.finishedAt || r.startedAt || '').slice(5, 16).replace('T', ' ');
+        const anomTag = r.anomalyCount > 0
+            ? `<span class="tag tag-amber tabular">🔔 ${r.anomalyCount} 项异动</span>`
+            : `<span class="tag tag-green">行情平稳</span>`;
+        const pushTag = r.notified
+            ? `<span class="tag tag-blue">已推送 Webhook</span>`
+            : (r.notifyDetail ? `<span style="color:var(--text-muted); font-size:11px;">${esc(r.notifyDetail)}</span>` : '');
+
+        const anomLines = (r.anomalies || []).map((a) => {
+            const cls = a.type === 'rise' ? 'color:#b45309;' : 'color:#047857;';
+            const link = a.url ? ` <a class="source-link" style="font-size:11.5px;" href="${esc(a.url)}" target="_blank" rel="noreferrer">货源 ↗</a>` : '';
+            return `<div class="tabular" style="font-size:11.5px; ${cls}">
+                • <strong>${esc(a.productName)}</strong>：${esc(a.label)}（均价 ¥${Number(a.meanPrice || 0).toFixed(2)} / 最低 ¥${Number(a.minPrice || 0).toFixed(2)}）${link}
+            </div>`;
+        }).join('');
+
+        return `<div class="patrol-run-card">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px;">
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <strong class="tabular">${esc(ts)}</strong>
+                    <span class="tag tag-neutral">${modeLbl}</span>
+                    <span class="tabular" style="color:var(--text-secondary);">核查 ${r.checkedCount} 项</span>
+                    ${anomTag}
+                </div>
+                <div>${pushTag}</div>
+            </div>
+            ${anomLines}
+        </div>`;
+    }).join('');
+}
+
+async function saveMonitorConfig(extraFields = {}) {
+    const channels = Array.from(document.querySelectorAll('input[name="mon_channel"]:checked')).map((c) => c.value);
+    if (!channels.length) return toast('请至少勾选一个巡检采集渠道');
+    const payload = {
+        enabled: el('monEnabledToggle').checked,
+        deepDetail: el('monDeepDetailToggle').checked,
+        scheduleMode: el('monScheduleMode').value,
+        dailyTime: el('monDailyTime').value || '09:00',
+        intervalHours: Number(el('monIntervalHours').value || 12),
+        provider: el('monProviderSelect').value,
+        channels,
+        dropThresholdPct: Number(el('monDropPct').value || 5),
+        riseThresholdPct: Number(el('monRisePct').value || 8),
+        notifyMode: el('monNotifyMode').value,
+        webhookPlatform: el('monWebhookPlatform').value,
+        webhookUrl: el('monWebhookUrl').value.trim(),
+        webhookSecret: el('monWebhookSecret').value.trim(),
+        ...extraFields,
+    };
+    const res = await fetch('/api/monitor/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    const body = await res.json();
+    if (!res.ok) return toast(body.error || '保存失败');
+    applyMonitorState(body.monitor, true);
+    el('monitorDrawer').classList.remove('open');
+    toast(body.monitor?.config?.enabled ? '✓ 已启用无人值守定时盯盘' : '自动盯盘配置已保存');
+}
+
+async function clearSavedWebhook() {
+    await saveMonitorConfig({ clearWebhook: true });
+    toast('已清除保存的 Webhook 地址');
+}
+
+async function sendTestWebhook() {
+    const btn = el('testWebhookBtn');
+    btn.disabled = true;
+    btn.textContent = '发送中…';
+    try {
+        const res = await fetch('/api/monitor/test-webhook', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                webhookPlatform: el('monWebhookPlatform').value,
+                webhookUrl: el('monWebhookUrl').value.trim(),
+                webhookSecret: el('monWebhookSecret').value.trim(),
+            }),
+        });
+        const body = await res.json();
+        toast((body.ok ? '✓ ' : '✕ ') + (body.detail || body.error || '测试结束'));
+    } catch (e) {
+        toast(e.message || '测试推送失败');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '发送测试推送';
+    }
+}
+
+async function triggerSilentPatrolNow() {
+    const res = await fetch('/api/monitor/run-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+    });
+    const body = await res.json();
+    if (!res.ok) return toast(body.message || body.error || '无法启动巡检');
+    if (body.monitor) applyMonitorState(body.monitor, false);
+    toast(body.message || '已启动后台静默巡检');
 }
 
 async function addManualWatchItem() {
@@ -2638,6 +3046,7 @@ async function addManualWatchItem() {
     if (!name) return toast('请输入要盯盘的原料或商品名称');
     const spec = el('watchSpecInput').value.trim();
     const qtyRaw = el('watchQtyInput').value.trim();
+    const alertRaw = el('watchAlertInput').value.trim();
     const unit = el('watchUnitInput').value;
     const res = await fetch('/api/watchlist', {
         method: 'POST',
@@ -2646,6 +3055,7 @@ async function addManualWatchItem() {
             productName: name,
             targetSpec: spec,
             purchaseQty: qtyRaw ? Number(qtyRaw) : null,
+            alertBelowPrice: alertRaw ? Number(alertRaw) : null,
             targetUnit: unit,
         }),
     });
@@ -2654,9 +3064,11 @@ async function addManualWatchItem() {
     el('watchNameInput').value = '';
     el('watchSpecInput').value = '';
     el('watchQtyInput').value = '';
+    el('watchAlertInput').value = '';
     watchlistItems = body.items || [];
     watchlistKeySet = new Set(watchlistItems.map((i) => normWatchKey(i.productName, i.targetUnit)));
     el('watchBadge').textContent = watchlistItems.length;
+    if (body.monitor) applyMonitorState(body.monitor, false);
     renderWatchlistCards();
     toast(`已将「${name}」加入盯盘看板`);
 }
@@ -2782,6 +3194,10 @@ function renderWatchlistCards() {
         const priceSummary = w.latestMean != null
             ? `均价 <strong>¥${Number(w.latestMean).toFixed(2)}</strong> · 最低 <strong>¥${Number(w.latestMin ?? w.latestMean).toFixed(2)}</strong> <span style="color:var(--text-muted);">(${esc(w.targetUnit)})</span>`
             : `<span style="color:var(--text-muted);">待首次采集报价</span>`;
+        const targetHit = (w.alertBelowPrice != null && w.latestMin != null && Number(w.latestMin) <= Number(w.alertBelowPrice));
+        const targetBadge = w.alertBelowPrice != null
+            ? `<span class="tag ${targetHit ? 'tag-green' : 'tag-neutral'} tabular">${targetHit ? '🎯 已破目标价' : '目标'} ≤¥${Number(w.alertBelowPrice).toFixed(2)}</span>`
+            : '';
         const metaLine = [
             w.targetSpec && `规格: ${w.targetSpec}`,
             w.purchaseQty && `参考量: ${w.purchaseQty}`,
@@ -2794,6 +3210,7 @@ function renderWatchlistCards() {
                 <div style="display:flex; align-items:center; flex-wrap:wrap; gap:7px;">
                     <span style="font-size:14px; font-weight:700;">${esc(w.productName)}</span>
                     ${deltaTag}
+                    ${targetBadge}
                 </div>
                 <div class="tabular" style="font-size:12.5px; margin-top:5px; color:var(--text-secondary);">
                     ${priceSummary}

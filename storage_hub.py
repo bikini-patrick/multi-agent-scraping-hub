@@ -89,8 +89,31 @@ class QuoteHistoryStore:
                     target_spec TEXT NOT NULL DEFAULT '',
                     target_unit TEXT NOT NULL DEFAULT '元/kg',
                     purchase_qty REAL,
+                    alert_below_price REAL,
                     created_at TEXT NOT NULL,
                     UNIQUE(norm_name, target_unit)
+                )"""
+            )
+            # Idempotent migration for existing databases created before alert_below_price
+            existing_cols = {
+                str(r[1]) for r in db.execute("PRAGMA table_info(watchlist)").fetchall()
+            }
+            if "alert_below_price" not in existing_cols:
+                db.execute("ALTER TABLE watchlist ADD COLUMN alert_below_price REAL")
+
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS monitor_runs (
+                    run_id TEXT PRIMARY KEY,
+                    trigger_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    checked_count INTEGER NOT NULL DEFAULT 0,
+                    anomaly_count INTEGER NOT NULL DEFAULT 0,
+                    notified INTEGER NOT NULL DEFAULT 0,
+                    notify_detail TEXT NOT NULL DEFAULT '',
+                    anomalies_json TEXT NOT NULL DEFAULT '[]',
+                    report_markdown TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT ''
                 )"""
             )
 
@@ -442,6 +465,7 @@ class QuoteHistoryStore:
         target_unit: str = "元/kg",
         target_spec: str = "",
         purchase_qty: float | None = None,
+        alert_below_price: float | None = None,
     ) -> dict[str, Any]:
         pname = product_name.strip()[:80]
         if not pname:
@@ -456,16 +480,25 @@ class QuoteHistoryStore:
             and purchase_qty > 0
             else None
         )
+        alert_val = (
+            float(alert_below_price)
+            if isinstance(alert_below_price, (int, float))
+            and not isinstance(alert_below_price, bool)
+            and alert_below_price > 0
+            else None
+        )
         ts = now_iso()
         with closing(self._connect()) as db, db:
             db.execute(
-                """INSERT INTO watchlist (norm_name, product_name, target_spec, target_unit, purchase_qty, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO watchlist
+                   (norm_name, product_name, target_spec, target_unit, purchase_qty, alert_below_price, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(norm_name, target_unit) DO UPDATE SET
                        product_name=excluded.product_name,
                        target_spec=CASE WHEN excluded.target_spec != '' THEN excluded.target_spec ELSE watchlist.target_spec END,
-                       purchase_qty=COALESCE(excluded.purchase_qty, watchlist.purchase_qty)""",
-                (nkey, pname, tspec, tunit, q_val, ts),
+                       purchase_qty=COALESCE(excluded.purchase_qty, watchlist.purchase_qty),
+                       alert_below_price=COALESCE(excluded.alert_below_price, watchlist.alert_below_price)""",
+                (nkey, pname, tspec, tunit, q_val, alert_val, ts),
             )
         items = self.list_watchlist_with_trends()
         return next(
@@ -525,6 +558,7 @@ class QuoteHistoryStore:
                         "targetSpec": w["target_spec"],
                         "targetUnit": tunit,
                         "purchaseQty": w["purchase_qty"],
+                        "alertBelowPrice": w["alert_below_price"],
                         "createdAt": w["created_at"],
                         "latestMin": latest["minPrice"] if latest else None,
                         "latestMean": latest["meanPrice"] if latest else None,
@@ -535,4 +569,82 @@ class QuoteHistoryStore:
                         "series": chron,
                     }
                 )
+        return out
+
+    # ------------------------------------------------------------------
+    # Direction 3: Autonomous Patrol Run History & Anomaly Logs
+    # ------------------------------------------------------------------
+    def create_monitor_run(self, trigger_type: str = "scheduled") -> str:
+        run_id = "mon_" + uuid.uuid4().hex[:10]
+        ts = now_iso()
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """INSERT INTO monitor_runs
+                   (run_id, trigger_type, status, started_at, finished_at)
+                   VALUES (?, ?, 'running', ?, '')""",
+                (run_id, trigger_type, ts),
+            )
+        return run_id
+
+    def finish_monitor_run(
+        self,
+        run_id: str,
+        *,
+        status: str = "completed",
+        checked_count: int = 0,
+        anomalies: list[dict[str, Any]] | None = None,
+        notified: bool = False,
+        notify_detail: str = "",
+        report_markdown: str = "",
+    ) -> dict[str, Any]:
+        anom_list = anomalies or []
+        ts = now_iso()
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """UPDATE monitor_runs
+                   SET status=?, checked_count=?, anomaly_count=?, notified=?,
+                       notify_detail=?, anomalies_json=?, report_markdown=?, finished_at=?
+                   WHERE run_id=?""",
+                (
+                    status,
+                    int(checked_count),
+                    len(anom_list),
+                    1 if notified else 0,
+                    str(notify_detail or "")[:300],
+                    json.dumps(anom_list, ensure_ascii=False),
+                    str(report_markdown or "")[:12000],
+                    ts,
+                    run_id,
+                ),
+            )
+        runs = self.list_monitor_runs(limit=1)
+        return runs[0] if runs else {"runId": run_id, "status": status}
+
+    def list_monitor_runs(self, limit: int = 15) -> list[dict[str, Any]]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT * FROM monitor_runs ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                (max(1, min(limit, 50)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                anoms = json.loads(r["anomalies_json"] or "[]")
+            except json.JSONDecodeError:
+                anoms = []
+            out.append(
+                {
+                    "runId": r["run_id"],
+                    "triggerType": r["trigger_type"],
+                    "status": r["status"],
+                    "checkedCount": r["checked_count"],
+                    "anomalyCount": r["anomaly_count"],
+                    "notified": bool(r["notified"]),
+                    "notifyDetail": r["notify_detail"],
+                    "anomalies": anoms,
+                    "reportMarkdown": r["report_markdown"],
+                    "startedAt": r["started_at"],
+                    "finishedAt": r["finished_at"],
+                }
+            )
         return out
