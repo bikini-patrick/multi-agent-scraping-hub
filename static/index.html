@@ -162,6 +162,33 @@
         @media (hover: hover) and (pointer: fine) {
             .btn-subtle:hover:not(:disabled) { border-color: rgba(15, 23, 42, 0.28); color: var(--text); }
         }
+        .btn-excel {
+            height: 32px;
+            padding: 0 13px;
+            border-radius: var(--radius-sm);
+            font-size: 12.5px;
+            font-weight: 600;
+            color: #ffffff;
+            background: var(--accent);
+            border: 1px solid #0d9488;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        @media (hover: hover) and (pointer: fine) {
+            .btn-excel:hover:not(:disabled) { background: #0d9488; }
+        }
+        .lan-url-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 6px 10px;
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 7px;
+            font-size: 12px;
+        }
         .btn-primary {
             height: 36px;
             padding: 0 16px;
@@ -1029,6 +1056,10 @@
                 <span id="loginDot" class="status-dot unconfigured"></span>
                 <span id="loginNavText">平台登录</span>
             </button>
+            <button class="btn-ghost" id="lanNavBtn" style="display:none;" onclick="openSettings()" title="已开启局域网团队共享访问">
+                <span class="status-dot"></span>
+                <span id="lanNavText">局域网共享</span>
+            </button>
             <button class="btn-subtle" onclick="openSettings()">
                 <span id="keyDot" class="status-dot unconfigured"></span>
                 <span id="statusText">模型设置</span>
@@ -1262,6 +1293,7 @@
     <div id="resultsHeader" class="results-header">
         <h2 id="resultsSummaryTitle">核验结果</h2>
         <div class="export-group">
+            <button id="exportXlsxBtn" class="btn-excel" onclick="exportXlsx()">导出 Excel (.xlsx)</button>
             <button id="exportCsvBtn" class="btn-subtle" onclick="exportCsv()">导出 CSV</button>
             <button id="exportJsonBtn" class="btn-subtle" onclick="exportJson()">导出 JSON</button>
         </div>
@@ -1274,11 +1306,11 @@
 <div id="settingsModal" class="backdrop" onclick="if(event.target===this)closeSettings()">
     <div class="modal wide">
         <div class="modal-head">
-            <h3>模型密钥与局域网 Ollama 配置</h3>
+            <h3>模型配置与局域网团队共享</h3>
             <button class="btn-ghost" onclick="closeSettings()">关闭</button>
         </div>
         <p style="font-size:12px; color:var(--text-muted); margin-bottom:14px;">
-            可选择云端 API 或局域网/本地部署的 Ollama 模型驱动全部智能体。云端密钥使用 Windows DPAPI 加密独立保存。
+            可选择云端 API 或局域网/本地 Ollama 模型驱动智能体，并可将本机采集中枢共享给同局域网采购同事协同使用。
         </p>
 
         <div style="padding:12px 14px; background:#f8fafc; border:1px solid var(--border); border-radius:10px; margin-bottom:14px;">
@@ -1310,10 +1342,57 @@
             <label for="deepseekKeyInput">DeepSeek API Key（云端可选）</label>
             <input type="password" id="deepseekKeyInput" placeholder="输入 DEEPSEEK_API_KEY">
         </div>
+
+        <!-- LAN Team Shared Access Panel -->
+        <div style="padding:12px 14px; background:#f8fafc; border:1px solid var(--border); border-radius:10px; margin:14px 0 10px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+                <label class="adv-check" style="font-size:12.5px; font-weight:600; color:var(--text);">
+                    <input type="checkbox" id="lanShareToggle">
+                    允许局域网团队共享访问 (0.0.0.0:<span id="lanPortText" class="tabular">8790</span>)
+                </label>
+                <span id="lanStatusBadge" class="tag tag-neutral">仅本机</span>
+            </div>
+            <div id="lanUrlsWrap" style="display:grid; gap:6px; margin-bottom:10px;"></div>
+            <div class="field" style="margin-bottom:4px;">
+                <label for="lanTokenInput">
+                    团队访问口令（DPAPI 加密存储，选填）
+                    <span id="lanTokenSavedHint" style="font-weight:400; color:var(--accent);"></span>
+                </label>
+                <div style="display:flex; gap:7px;">
+                    <input type="password" id="lanTokenInput" placeholder="设置口令后，局域网其他电脑需输入口令访问（本机直连免口令）">
+                    <button type="button" class="btn-ghost" id="clearLanTokenBtn" style="height:36px; white-space:nowrap; color:#dc2626; display:none;" onclick="clearLanToken()">清除口令</button>
+                </div>
+            </div>
+            <div id="lanRestartNote" style="font-size:11.5px; color:var(--text-muted); margin-top:4px;"></div>
+        </div>
+
         <div id="browserDetectNote" style="font-size:11.5px; color:var(--text-muted); margin-top:4px;"></div>
         <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
             <button class="btn-subtle" onclick="closeSettings()">取消</button>
             <button class="btn-primary" style="height:32px; font-size:12.5px;" onclick="saveSettings()">保存配置</button>
+        </div>
+    </div>
+</div>
+
+<!-- Team Access Passcode Gate Modal -->
+<div id="authModal" class="backdrop">
+    <div class="modal" style="max-width:390px;">
+        <div class="modal-head">
+            <h3>输入团队访问口令</h3>
+        </div>
+        <p style="font-size:12.5px; color:var(--text-secondary); margin-bottom:14px;">
+            当前多智能体采集中枢已开启局域网团队口令保护，请输入管理员配置的访问口令继续使用。
+        </p>
+        <div class="field">
+            <label for="authTokenInput">访问口令</label>
+            <input type="password" id="authTokenInput" placeholder="请输入团队访问口令"
+                onkeydown="if(event.key==='Enter'){event.preventDefault();submitAuthLogin();}">
+        </div>
+        <div id="authErrorText" style="font-size:12px; color:#dc2626; min-height:18px; margin-bottom:6px;"></div>
+        <div style="display:flex; justify-content:flex-end;">
+            <button class="btn-primary" id="authSubmitBtn" style="width:100%; justify-content:center;" onclick="submitAuthLogin()">
+                验证并进入控制台
+            </button>
         </div>
     </div>
 </div>
@@ -1627,6 +1706,7 @@ const AGENT_TO_WORKER_KEY = [
 
 let hubSettings = null;
 let lastResult = null;
+let lastExportTitle = '多智能体采购比价报表';
 let abortCtrl = null;
 let currentGateId = null;
 let cachedSnapshots = [];
@@ -1806,7 +1886,11 @@ async function launchPlatformLogin(platform) {
             browserSessions = body.sessions;
             updateLoginIndicators();
         }
-        toast(`已在浏览器打开 ${body.label}，扫码后此处状态会自动更新`);
+        if (body.remoteClient) {
+            toast(`已在服务器主机桌面打开 ${body.label} 登录窗口，请由服务器管理员扫码一次即可全团队共享`);
+        } else {
+            toast(`已在浏览器打开 ${body.label}，扫码后此处状态会自动更新`);
+        }
     } catch (e) {
         toast(e.message || '打开浏览器失败');
     }
@@ -2001,9 +2085,142 @@ function appendInteractionEvent(entry) {
     }
 }
 
+async function checkAuthAndInit() {
+    try {
+        const res = await fetch('/api/auth/status');
+        if (res.ok) {
+            const st = await res.json();
+            if (st.lan) applyLanInfoToUi(st.lan);
+            if (st.authRequired && !st.authenticated) {
+                openAuthModal();
+                return;
+            }
+        }
+    } catch {
+        /* ignore */
+    }
+    await loadSettings();
+}
+
+function openAuthModal(errMsg = '') {
+    el('authErrorText').textContent = errMsg;
+    el('authModal').classList.add('open');
+    setTimeout(() => el('authTokenInput')?.focus(), 60);
+}
+
+async function submitAuthLogin() {
+    const token = el('authTokenInput').value.trim();
+    if (!token) {
+        el('authErrorText').textContent = '请输入团队访问口令';
+        return;
+    }
+    const btn = el('authSubmitBtn');
+    btn.disabled = true;
+    btn.textContent = '验证中…';
+    el('authErrorText').textContent = '';
+    try {
+        const res = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token }),
+        });
+        const body = await res.json();
+        if (!res.ok || !body.ok) {
+            el('authErrorText').textContent = body.error || '访问口令不正确';
+            return;
+        }
+        el('authTokenInput').value = '';
+        el('authModal').classList.remove('open');
+        toast('✓ 口令验证通过');
+        await loadSettings();
+    } catch (e) {
+        el('authErrorText').textContent = e.message || '验证请求失败';
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '验证并进入控制台';
+    }
+}
+
+async function copyTextSafe(text) {
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            toast('✓ 已复制局域网共享链接');
+            return;
+        }
+    } catch {
+        /* fallback below for HTTP LAN origins */
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+        document.execCommand('copy');
+        toast('✓ 已复制局域网共享链接');
+    } catch {
+        toast('请手动选中链接复制');
+    } finally {
+        ta.remove();
+    }
+}
+
+function applyLanInfoToUi(lan) {
+    if (!lan) return;
+    if (lan.port) el('lanPortText').textContent = String(lan.port);
+    el('lanShareToggle').checked = Boolean(lan.lanPrefEnabled);
+    const badge = el('lanStatusBadge');
+    const navBtn = el('lanNavBtn');
+    const note = el('lanRestartNote');
+    const urlsWrap = el('lanUrlsWrap');
+
+    if (lan.lanActive) {
+        badge.className = 'tag tag-green';
+        badge.textContent = lan.tokenConfigured ? '✓ 共享已激活 · 口令保护' : '✓ 共享已激活 (0.0.0.0)';
+        if (navBtn) {
+            navBtn.style.display = 'inline-flex';
+            el('lanNavText').textContent = lan.tokenConfigured ? '局域网共享 (加密)' : '局域网共享';
+        }
+        note.textContent = lan.restartNeeded
+            ? '已保存关闭局域网共享，下次按常规模式重启服务后恢复仅本机访问。'
+            : '同局域网其他电脑可直接打开上方地址共用模型、浏览器登录态与历史缓存（若无法访问请确认 Windows 防火墙已放行该端口）。';
+    } else {
+        badge.className = lan.restartNeeded ? 'tag tag-amber' : 'tag tag-neutral';
+        badge.textContent = lan.restartNeeded ? '待重启生效' : '仅本机 (127.0.0.1)';
+        if (navBtn) navBtn.style.display = 'none';
+        note.textContent = lan.restartNeeded
+            ? '✓ 已开启共享配置！请重启服务（或直接运行「启动局域网共享服务.cmd」）即可对外监听 0.0.0.0。'
+            : '开启并保存后重启服务（或双击「启动局域网共享服务.cmd」），即可供团队成员跨电脑访问。';
+    }
+
+    el('lanTokenSavedHint').textContent = lan.tokenConfigured ? '（已设置访问口令，留空沿用）' : '';
+    el('clearLanTokenBtn').style.display = lan.tokenConfigured ? 'inline-flex' : 'none';
+
+    const urls = lan.lanUrls || [];
+    if (urls.length) {
+        urlsWrap.innerHTML = urls.map((u) => `
+            <div class="lan-url-row">
+                <span class="tabular" style="font-weight:600; color:var(--text); word-break:break-all;">${esc(u)}</span>
+                <button type="button" class="btn-subtle" style="height:26px; padding:0 9px; font-size:11.5px; flex:none;"
+                    onclick="copyTextSafe('${esc(u)}')">复制地址</button>
+            </div>
+        `).join('');
+    } else {
+        urlsWrap.innerHTML = '<div style="font-size:11.5px; color:var(--text-muted);">暂未探测到局域网网卡 IPv4 地址</div>';
+    }
+}
+
 async function loadSettings() {
     try {
         const res = await fetch('/api/settings');
+        if (res.status === 401) {
+            openAuthModal();
+            return;
+        }
+        if (!res.ok) return;
         hubSettings = await res.json();
         const qOk = hubSettings.configured?.qwen;
         const dOk = hubSettings.configured?.deepseek;
@@ -2018,6 +2235,9 @@ async function loadSettings() {
 
         if (hubSettings.ollama) {
             applyOllamaInfoToUi(hubSettings.ollama);
+        }
+        if (hubSettings.lan) {
+            applyLanInfoToUi(hubSettings.lan);
         }
         el('cacheBadge').textContent = hubSettings.cachedCount ?? 0;
         el('watchBadge').textContent = hubSettings.watchlistCount ?? 0;
@@ -2044,6 +2264,7 @@ function openSettings() {
 function closeSettings() {
     el('qwenKeyInput').value = '';
     el('deepseekKeyInput').value = '';
+    el('lanTokenInput').value = '';
     el('settingsModal').classList.remove('open');
 }
 
@@ -2093,7 +2314,7 @@ async function probeOllamaModels(silent = false) {
     }
 }
 
-async function saveSettings() {
+async function saveSettings(extraPayload = {}) {
     const res = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2102,13 +2323,32 @@ async function saveSettings() {
             deepseek: el('deepseekKeyInput').value,
             ollama_base_url: el('ollamaUrlInput').value.trim(),
             ollama_model: el('ollamaModelSelect').value,
+            lan_share_enabled: el('lanShareToggle').checked,
+            lan_access_token: el('lanTokenInput').value.trim(),
+            ...extraPayload,
         }),
     });
+    if (res.status === 401) {
+        openAuthModal();
+        return;
+    }
     const body = await res.json();
     if (!res.ok) return toast(body.error || '保存失败');
-    closeSettings();
-    toast('模型与 Ollama 配置已保存');
+    if (!extraPayload.keepOpen) {
+        closeSettings();
+    } else {
+        el('lanTokenInput').value = '';
+    }
+    const restartMsg = body.lan?.restartNeeded && el('lanShareToggle').checked
+        ? '配置已保存（重启服务或运行「启动局域网共享服务.cmd」后生效局域网访问）'
+        : '模型与局域网共享配置已保存';
+    toast(restartMsg);
     await loadSettings();
+}
+
+async function clearLanToken() {
+    await saveSettings({ clear_lan_token: true, keepOpen: true });
+    toast('已清除团队访问口令');
 }
 
 async function openHistoryModal() {
@@ -2139,6 +2379,7 @@ function closeHistoryModal() { el('historyModal').classList.remove('open'); }
 function loadCachedSnapshot(idx) {
     const item = cachedSnapshots[idx];
     if (!item?.summary) return;
+    lastExportTitle = `${item.product_name}_核价报表`;
     lastResult = { summaries: [{ ...item.summary, from_cache: true }], rounds: 0 };
     renderResults(lastResult);
     closeHistoryModal();
@@ -2213,6 +2454,7 @@ async function startRun() {
             signal: abortCtrl.signal,
         });
         if (!res.ok) {
+            if (res.status === 401) openAuthModal();
             const err = await res.json();
             throw new Error(err.error || '启动失败');
         }
@@ -2242,6 +2484,7 @@ async function startRun() {
                     el('gateBanner').classList.add('visible');
                     appendInteractionEvent({ agent: '人机协同', detail: `等待人工操作浏览器：${payload.reason}` });
                 } else if (ev === 'done') {
+                    lastExportTitle = '采购比价报表';
                     lastResult = payload;
                     renderResults(payload);
                     el('roundBadge').textContent = `已完成（共 ${payload.rounds || 1} 轮）`;
@@ -2377,6 +2620,55 @@ function renderResults(data) {
     }).join('');
 }
 
+async function exportXlsx() {
+    if (!lastResult?.summaries?.length) return toast('暂无可导出的核价结果');
+    const btn = el('exportXlsxBtn');
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '生成报表中…';
+    try {
+        const res = await fetch('/api/export/xlsx', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                title: lastExportTitle || '采购比价报表',
+                summaries: lastResult.summaries,
+            }),
+        });
+        if (res.status === 401) {
+            openAuthModal();
+            return;
+        }
+        if (!res.ok) {
+            let msg = '导出 Excel 失败';
+            try {
+                const err = await res.json();
+                msg = err.error || msg;
+            } catch { /* ignore */ }
+            return toast(msg);
+        }
+        const blob = await res.blob();
+        const cd = res.headers.get('Content-Disposition') || '';
+        let fileName = `${lastExportTitle || '采购比价报表'}.xlsx`;
+        const utf8Match = cd.match(/filename\*=UTF-8''([^;\s]+)/i);
+        if (utf8Match?.[1]) {
+            try { fileName = decodeURIComponent(utf8Match[1]); } catch { /* ignore */ }
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+        toast('✓ 已导出多工作表 Excel 比价报表 (.xlsx)');
+    } catch (e) {
+        toast(e.message || '导出 Excel 失败');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+    }
+}
+
 function exportJson() {
     if (!lastResult) return;
     const blob = new Blob([JSON.stringify(lastResult, null, 2)], { type: 'application/json;charset=utf-8' });
@@ -2413,7 +2705,7 @@ function exportCsv() {
 
 window.addEventListener('DOMContentLoaded', () => {
     syncTopologySquad();
-    loadSettings();
+    checkAuthAndInit();
 });
 
 /* =====================================================================
@@ -2605,6 +2897,7 @@ async function loadBatchJobResults(jobId) {
     const data = await res.json();
     const job = data.job;
     if (!job) return;
+    lastExportTitle = job.title || 'BOM批量核价报表';
     lastResult = { summaries: job.summaries || [], rounds: 1 };
     renderResults(lastResult);
     toast(`已载入批次「${job.title}」的 ${lastResult.summaries.length} 项核价结果`);
@@ -2685,6 +2978,7 @@ async function runBatchStream(initPayload) {
 
                 if (ev === 'batch_meta') {
                     activeBatchJobId = payload.jobId;
+                    lastExportTitle = payload.title || 'BOM批量核价报表';
                     liveSummaries = [...(payload.summaries || [])];
                     if (liveSummaries.length) {
                         lastResult = { summaries: liveSummaries, rounds: 1 };

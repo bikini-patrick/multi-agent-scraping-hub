@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import socket
 import sqlite3
 from contextlib import closing
 from ctypes import wintypes
@@ -95,6 +96,52 @@ def _dpapi_transform(data: bytes, *, decrypt: bool = False) -> bytes:
             free(dst.data)
 
 
+def detect_lan_ipv4_addresses() -> list[str]:
+    """Discover non-loopback IPv4 addresses of this host (primary outbound NIC first)."""
+    ips: list[str] = []
+
+    def _add(cand: str) -> None:
+        ip = (cand or "").strip()
+        if (
+            not ip
+            or ip.startswith("127.")
+            or ip.startswith("169.254.")
+            or ip == "0.0.0.0"
+            or ":" in ip
+        ):
+            return
+        if ip not in ips:
+            ips.append(ip)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            _add(s.getsockname()[0])
+    except OSError:
+        pass
+
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            addr = info[4][0]
+            if isinstance(addr, str):
+                _add(addr)
+    except OSError:
+        pass
+
+    # Prioritize standard office/home LAN subnets (192.168.x.x) ahead of WSL/Hyper-V (.1) or TUN virtual adapters
+    def _ip_rank(ip: str) -> tuple[int, int]:
+        ends_dot_one = 1 if ip.endswith(".1") else 0
+        if ip.startswith("192.168."):
+            return (0, ends_dot_one)
+        if ip.startswith("10."):
+            return (1, ends_dot_one)
+        return (2, ends_dot_one)
+
+    ips.sort(key=_ip_rank)
+    return ips
+
+
 class HubKeyStore:
     """Isolated SQLite + DPAPI key store for Multi-Agent Hub."""
 
@@ -120,7 +167,12 @@ class HubKeyStore:
             }
 
     def save_prefs(self, prefs: dict[str, str]) -> None:
-        allowed = {"ollama_base_url", "ollama_model", "monitor_config_json"}
+        allowed = {
+            "ollama_base_url",
+            "ollama_model",
+            "monitor_config_json",
+            "lan_share_enabled",
+        }
         rows = [
             (k, str(v).strip()[:4000])
             for k, v in prefs.items()
@@ -134,8 +186,12 @@ class HubKeyStore:
                 )
 
     def save_secret(self, secret_name: str, value: str) -> None:
-        """Encrypt and persist a sensitive secret (such as a Webhook URL or signing key) via Windows DPAPI."""
-        allowed_secrets = {"monitor_webhook_url", "monitor_webhook_secret"}
+        """Encrypt and persist a sensitive secret (such as a Webhook URL, signing key, or LAN access token) via Windows DPAPI."""
+        allowed_secrets = {
+            "monitor_webhook_url",
+            "monitor_webhook_secret",
+            "lan_access_token",
+        }
         if secret_name not in allowed_secrets:
             raise ValueError(f"不支持的密钥项: {secret_name}")
         cleaned = (value or "").strip()
@@ -156,6 +212,7 @@ class HubKeyStore:
         env_map = {
             "monitor_webhook_url": "HUB_WEBHOOK_URL",
             "monitor_webhook_secret": "HUB_WEBHOOK_SECRET",
+            "lan_access_token": "HUB_ACCESS_TOKEN",
         }
         val = os.getenv(env_map.get(secret_name, ""), "").strip()
         with closing(sqlite3.connect(self.path)) as db:

@@ -11,6 +11,7 @@ from urllib.parse import quote_plus, urlsplit, urlunsplit
 
 import httpx
 
+from config import detect_lan_ipv4_addresses
 from schemas import now_iso
 
 PLATFORM_LABELS: dict[str, str] = {
@@ -74,9 +75,10 @@ def validate_webhook_target(url: str, *, blocked_local_port: int | None = None) 
     parts = urlsplit(cleaned)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("Webhook 地址必须是以 http:// 或 https:// 开头的有效 URL")
+    local_hosts = {"127.0.0.1", "localhost", "::1", "0.0.0.0", *detect_lan_ipv4_addresses()}
     if (
         blocked_local_port
-        and parts.hostname in ("127.0.0.1", "localhost", "::1")
+        and parts.hostname in local_hosts
         and parts.port == blocked_local_port
     ):
         raise ValueError("Webhook 地址不能指向采集中枢自身监听端口")

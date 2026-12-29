@@ -16,14 +16,20 @@
    - **④ `Verifier` 审核与归档智能体**（`agents/verifier.py` + `storage_hub.py`）：按采购量匹配阶梯单价、核验起订量（MOQ）、统一换算目标单价、3 倍中位数剔除离群价并写入历史价格序列。
 2. **采集前登录态持久化**
    - 内置「平台登录」管理面板，支持手动扫码登录 1688 / 淘宝 / 京东；登录 Cookie 通过 Windows DPAPI 加密持久化存储，关闭浏览器或重启服务无需重复登录（严格合规人机协同，绝不自动绕过验证码）。
-3. **Excel / CSV 采购清单批量核价 + SQLite 断点续采**
-   - 支持直接拖拽上传 `.xlsx` / `.csv`（兼容中文 Excel GBK 与 UTF-8）或粘贴表格，逐项流式核价并落盘断点，暂停或中断后可一键断点续采。
+3. **Excel / CSV 采购清单批量核价、断点续采 & 专业 `.xlsx` 采购比价报表导出**
+   - 支持直接拖拽上传 `.xlsx` / `.csv`（兼容中文 Excel GBK 与 UTF-8）或粘贴表格，逐项流式核价并落盘断点，暂停或中断后可一键断点续采；
+   - 支持一键导出双工作表专业 **Excel (`.xlsx`) 采购比价报表**（`tools/xlsx_exporter.py`，零第三方重依赖）：
+     - **Sheet 1 `采购核价汇总`**：自带 Excel 实时金额计算公式（`ROUND(采购量*单价, 2)` 与底部 `SUM` 合计行）、首行冻结、表头筛选、历史涨跌幅与首选货源直达超链接，且导出的工作表可直接再次拖入系统复核；
+     - **Sheet 2 `全渠道比价明细`**：完整保留各渠道核验排名、SKU 规格、命中阶梯、MOQ 匹配高亮及可点击货源链接。
 4. **重点原料常驻盯盘看板、无人值守定时巡检 & 价格异动推送**
    - 支持一键将核价商品加入盯盘清单（可设单品**目标抄底价**），展示涨跌幅与原生 SVG 历史价格走势曲线；
    - 内置常驻定时巡检调度器（`tools/monitor_scheduler.py`），支持按**每日固定时间**（如 `09:00`）或**固定间隔小时**无头静默刷新全部盯盘行情；
    - 当发现超阈值大幅降价（抄底信号）、跌破目标价或异常涨价时，自动通过 **企业微信 / 钉钉（支持 `SEC...` 加签）/ 飞书（互动卡片 + 签名校验）/ 自定义 JSON Webhook**（`tools/webhook_notifier.py`）推送预警日报与货源直达链接。
-5. **标准对外集成接口**
-   - 内置可视化控制台（`http://127.0.0.1:8790/`）、同步微服务 API（`POST /api/v1/quote`）、命令行工具（`cli.py`）与标准 stdio **MCP Server**（`mcp_server.py`）。
+5. **局域网团队共享访问 & 口令保护**
+   - 支持一键以局域网共享模式启动（双击 `启动局域网共享服务.cmd` 或 `python web_server.py --host 0.0.0.0`），自动探测并展示本机局域网访问地址（`http://192.168.x.x:8790/`）；
+   - 团队成员在自己电脑浏览器打开即可共用服务器的本地/云端大模型、已扫码的 1688/淘宝登录态与共享历史缓存；支持配置 DPAPI 加密的**团队访问口令**（本机直连免口令，局域网网页弹窗验证，REST API 支持 `Authorization: Bearer <口令>`）。
+6. **标准对外集成接口**
+   - 内置可视化控制台（`http://127.0.0.1:8790/`）、同步微服务 API（`POST /api/v1/quote`、`POST /api/v1/export/xlsx`）、命令行工具（`cli.py`）与标准 stdio **MCP Server**（`mcp_server.py`）。
 
 ---
 
@@ -43,7 +49,7 @@
    git clone https://github.com/bikini-patrick/multi-agent-scraping-hub.git
    cd multi-agent-scraping-hub
    ```
-2. 直接双击 **`启动多智能体采集中枢.cmd`**（会自动创建 `.venv`、安装 `requirements.txt` 依赖并打开 `http://127.0.0.1:8790/`）。
+2. 直接双击 **`启动多智能体采集中枢.cmd`**（仅本机访问），或双击 **`启动局域网共享服务.cmd`**（允许同局域网团队成员通过 `http://服务器IP:8790/` 协同访问；首次启动会自动创建 `.venv` 并安装 `requirements.txt` 依赖）。
 
 ### 方式二：手动命令行启动（Windows / macOS / Linux）
 
@@ -56,7 +62,10 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r requirements.txt
+# 仅本机访问
 python web_server.py --port 8790
+# 或开启局域网团队共享（可选加 --token 设置团队访问口令）
+python web_server.py --host 0.0.0.0 --port 8790
 ```
 
 启动后在浏览器访问：`http://127.0.0.1:8790/`

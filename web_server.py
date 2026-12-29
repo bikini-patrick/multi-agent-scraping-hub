@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import logging
+import os
+import re
+import secrets
 import sys
 import threading
+import time
 import uuid
 import webbrowser
+from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 HUB_DIR = Path(__file__).resolve().parent
 if str(HUB_DIR) not in sys.path:
     sys.path.insert(0, str(HUB_DIR))
 
-from config import PROVIDERS, HubKeyStore
+from config import PROVIDERS, HubKeyStore, detect_lan_ipv4_addresses
 from graph import execute_multi_agent_task
 from llm_client import LLMClient, probe_ollama_server
 from schemas import CHANNEL_NAMES
@@ -26,8 +34,11 @@ from storage_hub import QuoteHistoryStore
 from tools.bom_importer import parse_bom_payload
 from tools.browser_pool import find_local_chromium_binary, get_shared_browser_pool
 from tools.monitor_scheduler import WatchlistMonitorScheduler
+from tools.xlsx_exporter import build_comparison_xlsx
 
 STATIC_DIR = HUB_DIR / "static"
+SESSION_COOKIE_NAME = "hub_session"
+VALID_HOST_RE = re.compile(r"^[A-Za-z0-9.\-\[\]:]+$")
 
 
 class GateWaiter:
@@ -47,6 +58,9 @@ class HubServer(ThreadingHTTPServer):
         data_db: Path | None = None,
         quotes_db: Path | None = None,
         *,
+        host: str | None = None,
+        access_token: str | None = None,
+        require_token_on_loopback: bool = False,
         enable_scheduler: bool = True,
     ) -> None:
         self.key_store = HubKeyStore(data_db)
@@ -56,7 +70,22 @@ class HubServer(ThreadingHTTPServer):
         self.history_store = QuoteHistoryStore(quotes_db or default_quotes_db)
         self.lock = threading.Lock()
         self.pending_gates: dict[str, GateWaiter] = {}
-        super().__init__(("127.0.0.1", port), HubHandler)
+        self._session_secret = secrets.token_bytes(32)
+        self._cli_token_override = (
+            access_token.strip() if access_token is not None else None
+        )
+        self.require_token_on_loopback = require_token_on_loopback
+
+        prefs = self.key_store.get_prefs()
+        resolved_host = (
+            (host or "").strip()
+            or os.getenv("HUB_HOST", "").strip()
+            or ("0.0.0.0" if prefs.get("lan_share_enabled") == "1" else "127.0.0.1")
+        )
+        self.bind_host = resolved_host
+        self.lan_active = resolved_host not in ("127.0.0.1", "localhost", "::1")
+
+        super().__init__((self.bind_host, port), HubHandler)
         self.monitor_scheduler = WatchlistMonitorScheduler(
             self.key_store,
             self.history_store,
@@ -64,6 +93,39 @@ class HubServer(ThreadingHTTPServer):
         )
         if enable_scheduler:
             self.monitor_scheduler.start()
+
+    def get_active_access_token(self) -> str:
+        if self._cli_token_override is not None:
+            return self._cli_token_override
+        return self.key_store.load_secret("lan_access_token")
+
+    def make_session_token(self, raw_token: str) -> str:
+        return hmac.new(
+            self._session_secret,
+            raw_token.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def get_lan_urls(self) -> list[str]:
+        port = self.server_port
+        if self.bind_host not in ("0.0.0.0", "127.0.0.1", "localhost", "::1"):
+            return [f"http://{self.bind_host}:{port}/"]
+        return [f"http://{ip}:{port}/" for ip in detect_lan_ipv4_addresses()]
+
+    def get_lan_status(self) -> dict[str, Any]:
+        prefs = self.key_store.get_prefs()
+        raw_pref = prefs.get("lan_share_enabled")
+        pref_on = (raw_pref == "1") if raw_pref in ("0", "1") else self.lan_active
+        token_set = bool(self.get_active_access_token())
+        return {
+            "bindHost": self.bind_host,
+            "lanActive": self.lan_active,
+            "lanPrefEnabled": pref_on,
+            "restartNeeded": bool(pref_on != self.lan_active),
+            "tokenConfigured": token_set,
+            "lanUrls": self.get_lan_urls(),
+            "port": self.server_port,
+        }
 
     def server_close(self) -> None:
         try:
@@ -128,6 +190,7 @@ class HubServer(ThreadingHTTPServer):
             },
             "batchJobs": batch_jobs,
             "browserSessions": sessions,
+            "lan": self.get_lan_status(),
         }
 
     def update_keys(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -143,8 +206,22 @@ class HubServer(ThreadingHTTPServer):
                 for k in ("ollama_base_url", "ollama_model")
                 if isinstance(payload.get(k), str) and str(payload[k]).strip()
             }
+            if "lan_share_enabled" in payload:
+                val = payload.get("lan_share_enabled")
+                prefs["lan_share_enabled"] = (
+                    "1" if val in (True, 1, "1", "true", "yes") else "0"
+                )
             if prefs:
                 self.key_store.save_prefs(prefs)
+            if payload.get("clear_lan_token"):
+                self.key_store.save_secret("lan_access_token", "")
+                self._cli_token_override = None
+            elif isinstance(payload.get("lan_access_token"), str) and payload["lan_access_token"].strip():
+                self.key_store.save_secret(
+                    "lan_access_token",
+                    payload["lan_access_token"].strip(),
+                )
+                self._cli_token_override = None
         return self.get_settings_status(probe_ollama=True)
 
     def register_gate(self, info: dict[str, Any]) -> GateWaiter:
@@ -169,13 +246,85 @@ class HubHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         logging.getLogger("multi_agent_hub").info(fmt, *args)
 
-    def _check_local_origin(self) -> bool:
-        host = self.headers.get("Host", "")
+    def _is_loopback_client(self) -> bool:
+        client_ip = str(self.client_address[0] if self.client_address else "")
+        return client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _is_authenticated(self) -> bool:
+        active_token = self.server.get_active_access_token()
+        if not active_token:
+            return True
+        if self._is_loopback_client() and not self.server.require_token_on_loopback:
+            return True
+
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            cand = auth_hdr[7:].strip()
+            if cand and hmac.compare_digest(cand.encode("utf-8"), active_token.encode("utf-8")):
+                return True
+
+        x_tok = (self.headers.get("X-Hub-Token") or "").strip()
+        if x_tok and hmac.compare_digest(x_tok.encode("utf-8"), active_token.encode("utf-8")):
+            return True
+
+        raw_cookie = self.headers.get("Cookie") or ""
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                morsel = jar.get(SESSION_COOKIE_NAME)
+                if morsel and morsel.value:
+                    expected = self.server.make_session_token(active_token)
+                    if hmac.compare_digest(morsel.value, expected):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def _check_origin_and_auth(self, route: str, method: str) -> bool:
+        host = (self.headers.get("Host") or "").strip()
         port = self.server.server_port
-        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
         origin = self.headers.get("Origin")
-        if host not in allowed or (origin and origin != f"http://{host}"):
-            self._send_json(403, {"error": "仅允许本机访问多智能体中枢服务。"})
+
+        if not self.server.lan_active:
+            allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if host not in allowed_hosts:
+                self._send_json(
+                    403,
+                    {
+                        "error": "当前仅开启本机访问模式。如需局域网共享，请在设置中开启局域网访问或运行「启动局域网共享服务.cmd」。"
+                    },
+                )
+                return False
+        else:
+            expected_suffix = f":{port}"
+            valid_host = (
+                bool(host)
+                and VALID_HOST_RE.match(host) is not None
+                and (host.endswith(expected_suffix) or (port == 80 and ":" not in host))
+            )
+            if not valid_host:
+                self._send_json(403, {"error": "非法 Host 请求头"})
+                return False
+
+        if origin and origin != f"http://{host}":
+            self._send_json(403, {"error": "拒绝跨站请求 (Origin Mismatch)"})
+            return False
+
+        # Allow public shell & login endpoints so remote teammates can render UI and submit passcode
+        if (method == "GET" and route in ("/", "/index.html", "/favicon.ico", "/api/auth/status")) or (
+            method == "POST" and route in ("/api/auth/login", "/api/auth/logout")
+        ):
+            return True
+
+        if not self._is_authenticated():
+            self._send_json(
+                401,
+                {
+                    "error": "该采集中枢已开启团队访问口令保护，请先输入访问口令。",
+                    "authRequired": True,
+                },
+            )
             return False
         return True
 
@@ -189,20 +338,50 @@ class HubHandler(BaseHTTPRequestHandler):
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
         )
 
-    def _send_json(self, code: int, payload: Any) -> None:
+    def _send_json(
+        self,
+        code: int,
+        payload: Any,
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_binary(
+        self,
+        code: int,
+        raw: bytes,
+        *,
+        content_type: str,
+        download_filename: str,
+        ascii_fallback: str = "export.xlsx",
+    ) -> None:
+        encoded_name = quote(download_filename, safe="")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header(
+            "Content-Disposition",
+            f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+        )
         self._security_headers()
         self.end_headers()
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
-        if not self._check_local_origin():
-            return
         parsed = urlsplit(self.path)
         route = parsed.path
+        if not self._check_origin_and_auth(route, "GET"):
+            return
         query_params = parse_qs(parsed.query)
 
         if route in ("/", "/index.html"):
@@ -213,6 +392,23 @@ class HubHandler(BaseHTTPRequestHandler):
             self._security_headers()
             self.end_headers()
             self.wfile.write(html)
+        elif route == "/favicon.ico":
+            self.send_response(204)
+            self._security_headers()
+            self.end_headers()
+        elif route == "/api/auth/status":
+            tok = self.server.get_active_access_token()
+            authed = self._is_authenticated()
+            self._send_json(
+                200,
+                {
+                    "authRequired": bool(tok) and not authed,
+                    "tokenConfigured": bool(tok),
+                    "authenticated": authed,
+                    "isLoopback": self._is_loopback_client(),
+                    "lan": self.server.get_lan_status(),
+                },
+            )
         elif route == "/api/settings":
             self._send_json(200, self.server.get_settings_status())
         elif route == "/api/ollama/models":
@@ -262,7 +458,8 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "未找到资源"})
 
     def do_POST(self) -> None:
-        if not self._check_local_origin():
+        route = urlsplit(self.path).path
+        if not self._check_origin_and_auth(route, "POST"):
             return
         if self.headers.get_content_type() != "application/json":
             self._send_json(415, {"error": "请求须为 application/json"})
@@ -275,32 +472,85 @@ class HubHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("JSON 根节点须为对象")
-            if self.path == "/api/settings":
+            if route == "/api/auth/login":
+                active_token = self.server.get_active_access_token()
+                submitted = str(data.get("token") or "").strip()
+                if not active_token:
+                    self._send_json(200, {"ok": True, "authenticated": True})
+                    return
+                if not submitted or not hmac.compare_digest(
+                    submitted.encode("utf-8"),
+                    active_token.encode("utf-8"),
+                ):
+                    time.sleep(0.15)
+                    self._send_json(401, {"ok": False, "error": "团队访问口令不正确，请重试"})
+                    return
+                cookie_val = self.server.make_session_token(active_token)
+                cookie_hdr = (
+                    f"{SESSION_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Strict; "
+                    "Path=/; Max-Age=604800"
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "authenticated": True},
+                    extra_headers=[("Set-Cookie", cookie_hdr)],
+                )
+            elif route == "/api/auth/logout":
+                clear_hdr = f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                self._send_json(
+                    200,
+                    {"ok": True},
+                    extra_headers=[("Set-Cookie", clear_hdr)],
+                )
+            elif route in ("/api/export/xlsx", "/api/v1/export/xlsx"):
+                xlsx_bytes = build_comparison_xlsx(data)
+                ts_tag = datetime.now().strftime("%Y%m%d_%H%M")
+                raw_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(data.get("title") or "").strip())
+                dl_name = (
+                    f"{raw_title[:40]}_{ts_tag}.xlsx"
+                    if raw_title
+                    else f"采购比价报表_{ts_tag}.xlsx"
+                )
+                self._send_binary(
+                    200,
+                    xlsx_bytes,
+                    content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    download_filename=dl_name,
+                    ascii_fallback=f"procurement_quotes_{ts_tag}.xlsx",
+                )
+            elif route == "/api/settings":
                 self._send_json(200, self.server.update_keys(data))
-            elif self.path == "/api/gate/resolve":
+            elif route == "/api/gate/resolve":
                 ok = self.server.resolve_gate(
                     str(data.get("gateId", "")),
                     str(data.get("action", "skip")),
                 )
                 self._send_json(200, {"ok": ok})
-            elif self.path in ("/api/cache/clear", "/api/v1/cache/clear"):
+            elif route in ("/api/cache/clear", "/api/v1/cache/clear"):
                 self.server.history_store.clear_cache()
                 self._send_json(200, {"ok": True})
-            elif self.path == "/api/browser/login":
+            elif route == "/api/browser/login":
                 platform = str(data.get("platform") or "").strip().lower()
                 pool = get_shared_browser_pool(headless=False)
                 opened = pool.open_login_window(platform)
                 sessions = pool.get_login_statuses(ensure_open=False)
-                self._send_json(200, {**opened, "sessions": sessions})
-            elif self.path == "/api/browser/logout":
+                self._send_json(
+                    200,
+                    {
+                        **opened,
+                        "sessions": sessions,
+                        "remoteClient": not self._is_loopback_client(),
+                    },
+                )
+            elif route == "/api/browser/logout":
                 platform = str(data.get("platform") or "").strip().lower()
                 pool = get_shared_browser_pool(headless=False)
                 sessions = pool.clear_saved_login(platform)
                 self._send_json(200, {"ok": True, "sessions": sessions})
-            elif self.path == "/api/bom/parse":
+            elif route == "/api/bom/parse":
                 items = parse_bom_payload(data)
                 self._send_json(200, {"ok": True, "items": items})
-            elif self.path == "/api/batch/create":
+            elif route == "/api/batch/create":
                 items = data.get("items")
                 if not isinstance(items, list) or not items:
                     raise ValueError("请提供非空的批量采购清单 items")
@@ -308,7 +558,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 options = data.get("options") if isinstance(data.get("options"), dict) else {}
                 job = self.server.history_store.create_batch_job(title, items, options)
                 self._send_json(200, {"ok": True, "job": job})
-            elif self.path == "/api/batch/delete":
+            elif route == "/api/batch/delete":
                 jid = str(data.get("jobId") or "").strip()
                 if not jid:
                     raise ValueError("缺少 jobId")
@@ -317,9 +567,9 @@ class HubHandler(BaseHTTPRequestHandler):
                     200,
                     {"ok": True, "jobs": self.server.history_store.list_batch_jobs(limit=15)},
                 )
-            elif self.path == "/api/batch/stream":
+            elif route == "/api/batch/stream":
                 self._handle_batch_stream(data)
-            elif self.path == "/api/watchlist":
+            elif route == "/api/watchlist":
                 item = self.server.history_store.upsert_watchlist_item(
                     product_name=str(data.get("productName") or data.get("name") or ""),
                     target_unit=str(data.get("targetUnit") or data.get("unit") or "元/kg"),
@@ -336,13 +586,13 @@ class HubHandler(BaseHTTPRequestHandler):
                         "monitor": self.server.monitor_scheduler.get_status(),
                     },
                 )
-            elif self.path == "/api/monitor/config":
+            elif route == "/api/monitor/config":
                 mon = self.server.monitor_scheduler.save_config(data)
                 self._send_json(200, {"ok": True, "monitor": mon})
-            elif self.path == "/api/monitor/test-webhook":
+            elif route == "/api/monitor/test-webhook":
                 res = self.server.monitor_scheduler.send_test_webhook(data)
                 self._send_json(200 if res.get("ok") else 400, res)
-            elif self.path == "/api/monitor/run-now":
+            elif route == "/api/monitor/run-now":
                 if data.get("sync"):
                     run_rec = self.server.monitor_scheduler.run_patrol_sync(
                         trigger_type="manual"
@@ -367,7 +617,7 @@ class HubHandler(BaseHTTPRequestHandler):
                             "monitor": self.server.monitor_scheduler.get_status(),
                         },
                     )
-            elif self.path == "/api/watchlist/remove":
+            elif route == "/api/watchlist/remove":
                 wid = int(data.get("id") or 0)
                 if wid <= 0:
                     raise ValueError("缺少有效的盯盘项 ID")
@@ -379,9 +629,9 @@ class HubHandler(BaseHTTPRequestHandler):
                         "items": self.server.history_store.list_watchlist_with_trends(history_points=20),
                     },
                 )
-            elif self.path == "/api/v1/quote":
+            elif route == "/api/v1/quote":
                 self._handle_sync_quote_v1(data)
-            elif self.path == "/api/run/stream":
+            elif route == "/api/run/stream":
                 self._handle_stream_run(data)
             else:
                 self._send_json(404, {"error": "未知接口"})
@@ -738,15 +988,36 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
     parser = argparse.ArgumentParser(description="独立多智能体协同采集观察台与 API 服务")
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="",
+        help="监听地址：默认 127.0.0.1（仅本机），传 0.0.0.0 开启局域网团队共享访问",
+    )
     parser.add_argument("--port", type=int, default=8790)
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="可选的局域网团队访问口令（留空则读取已加密保存的口令或 HUB_ACCESS_TOKEN）",
+    )
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
 
-    with HubServer(args.port) as srv:
-        url = f"http://127.0.0.1:{srv.server_port}/"
-        print(f"Multi-Agent Scraping Hub: {url}", flush=True)
+    with HubServer(
+        args.port,
+        host=args.host or None,
+        access_token=args.token,
+    ) as srv:
+        local_url = f"http://127.0.0.1:{srv.server_port}/"
+        print(f"Multi-Agent Scraping Hub (Local): {local_url}", flush=True)
+        if srv.lan_active:
+            lan_urls = srv.get_lan_urls()
+            tok_hint = "已启用访问口令保护" if srv.get_active_access_token() else "未设口令（建议在设置中配置团队口令）"
+            for u in lan_urls:
+                print(f"Multi-Agent Scraping Hub (LAN)  : {u} [{tok_hint}]", flush=True)
         if args.open:
-            webbrowser.open(url)
+            webbrowser.open(local_url)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

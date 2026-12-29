@@ -1501,6 +1501,288 @@ class MultiAgentHubV2Tests(unittest.TestCase):
                 srv_thread.join()
                 wh_thread.join()
 
+    def test_xlsx_comparison_exporter_formulas_hyperlinks_and_roundtrip_reimport(self) -> None:
+        import base64
+        import io
+        import xml.etree.ElementTree as ET
+        import zipfile
+        from tools.bom_importer import parse_bom_payload
+        from tools.xlsx_exporter import build_comparison_xlsx
+
+        sample_payload = {
+            "title": "Q4化工采购比价单",
+            "summaries": [
+                {
+                    "product_name": "PP T30S",
+                    "target_unit": "元/kg",
+                    "purchase_qty": 1000.0,
+                    "offer_count": 2,
+                    "min_price": 7.6,
+                    "median_price": 7.8,
+                    "mean_price": 7.8,
+                    "max_price": 8.0,
+                    "trend": {"delta_pct": -5.0, "previous_mean": 8.21},
+                    "notes": "大宗阶梯价平稳",
+                    "offers": [
+                        {
+                            "product_name": "PP T30S",
+                            "platform_label": "1688批发",
+                            "shop_name": "宁波源头塑化",
+                            "title": "中石化 PP T30S 拉丝注塑级 25kg/袋",
+                            "spec": "T30S 注塑级 25kg",
+                            "raw_price": "¥190/袋",
+                            "tier_applied": "命中 ≥40袋 阶梯价",
+                            "unit_price": 7.6,
+                            "unit": "元/kg",
+                            "moq": "2袋起批",
+                            "moq_compatible": True,
+                            "detail_enriched": True,
+                            "reason": "190元 ÷ 25kg = 7.60元/kg",
+                            "url": "https://detail.1688.com/offer/88990011.html?spm=" + ("a" * 260),
+                        },
+                        {
+                            "product_name": "PP T30S",
+                            "platform_label": "公开B2B",
+                            "shop_name": "=CMD|' /C calc'!A0",
+                            "title": "+恶意公式注入标题测试",
+                            "spec": "国标",
+                            "raw_price": "¥8000/吨",
+                            "tier_applied": "",
+                            "unit_price": 8.0,
+                            "unit": "元/kg",
+                            "moq": "5吨起批",
+                            "moq_compatible": False,
+                            "detail_enriched": False,
+                            "reason": "8000元/吨 ÷ 1000 = 8.00元/kg",
+                            "url": "https://www.100ppi.com/price/pp.html",
+                        },
+                    ],
+                },
+                {
+                    "product_name": "滑石粉",
+                    "target_unit": "元/kg",
+                    "purchase_qty": 500.0,
+                    "offer_count": 1,
+                    "min_price": 1.5,
+                    "median_price": 1.5,
+                    "mean_price": 1.5,
+                    "max_price": 1.5,
+                    "notes": "工业级现货",
+                    "offers": [
+                        {
+                            "product_name": "滑石粉",
+                            "platform_label": "1688批发",
+                            "shop_name": "莱州粉体厂",
+                            "title": "1250目超细滑石粉",
+                            "spec": "1250目 25kg/袋",
+                            "raw_price": "¥37.5/袋",
+                            "unit_price": 1.5,
+                            "unit": "元/kg",
+                            "moq": "1袋起批",
+                            "moq_compatible": True,
+                            "detail_enriched": True,
+                            "reason": "37.5 ÷ 25 = 1.50元/kg",
+                            "url": "https://detail.1688.com/offer/776655.html",
+                        }
+                    ],
+                },
+            ],
+        }
+
+        xlsx_bytes = build_comparison_xlsx(sample_payload)
+        self.assertEqual(xlsx_bytes[:4], b"PK\x03\x04")
+
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("xl/workbook.xml", names)
+            self.assertIn("xl/styles.xml", names)
+            self.assertIn("xl/worksheets/sheet1.xml", names)
+            self.assertIn("xl/worksheets/sheet2.xml", names)
+            self.assertIn("xl/worksheets/_rels/sheet1.xml.rels", names)
+            self.assertIn("xl/worksheets/_rels/sheet2.xml.rels", names)
+            # Parse every XML entry to guarantee strict well-formed XML
+            for xml_name in names:
+                if xml_name.endswith((".xml", ".rels")):
+                    ET.fromstring(zf.read(xml_name))
+
+            wb_txt = zf.read("xl/workbook.xml").decode("utf-8")
+            self.assertIn('name="采购核价汇总"', wb_txt)
+            self.assertIn('name="全渠道比价明细"', wb_txt)
+
+            s1_txt = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            self.assertIn("<f>ROUND(E2*G2,2)</f><v>7600.00</v>", s1_txt)
+            self.assertIn("<f>SUM(L2:L3)</f><v>8350.00</v>", s1_txt)
+            self.assertIn('state="frozen"', s1_txt)
+
+            s2_txt = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
+            # Formula injection prefixes (=, +) must be neutralized with leading quote
+            self.assertIn("'=CMD|", s2_txt)
+            self.assertIn("'+恶意公式注入标题测试", s2_txt)
+
+            s2_rels = zf.read("xl/worksheets/_rels/sheet2.xml.rels").decode("utf-8")
+            self.assertIn("detail.1688.com/offer/88990011.html", s2_rels)
+
+        # Round-trip test: exported .xlsx can be directly re-imported as a BOM list (skipping '合计')!
+        reimported = parse_bom_payload(
+            {
+                "fileName": "exported_report.xlsx",
+                "fileBase64": base64.b64encode(xlsx_bytes).decode("ascii"),
+            }
+        )
+        self.assertEqual(len(reimported), 2)
+        self.assertEqual(reimported[0]["name"], "PP T30S")
+        self.assertEqual(reimported[0]["quantity"], 1000.0)
+        self.assertEqual(reimported[0]["unit"], "元/kg")
+        self.assertEqual(reimported[1]["name"], "滑石粉")
+        self.assertEqual(reimported[1]["quantity"], 500.0)
+
+        # Also test HTTP endpoint POST /api/export/xlsx
+        with HubServer(0, self.db_path, self.quotes_db, enable_scheduler=False) as srv:
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                req_xlsx = Request(
+                    base + "/api/export/xlsx",
+                    data=json.dumps(sample_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(req_xlsx, timeout=5) as rx:
+                    ct = rx.headers.get("Content-Type", "")
+                    cd = rx.headers.get("Content-Disposition", "")
+                    dl_bytes = rx.read()
+                self.assertIn("spreadsheetml.sheet", ct)
+                self.assertIn("filename*=UTF-8''", cd)
+                self.assertEqual(dl_bytes[:4], b"PK\x03\x04")
+            finally:
+                srv.shutdown()
+                t.join()
+
+    def test_lan_shared_access_host_validation_and_token_auth(self) -> None:
+        from urllib.error import HTTPError
+
+        with HubServer(
+            0,
+            self.db_path,
+            self.quotes_db,
+            host="0.0.0.0",
+            access_token="team-secret-8899",
+            require_token_on_loopback=True,
+            enable_scheduler=False,
+        ) as srv:
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            port = srv.server_port
+            base = f"http://127.0.0.1:{port}"
+            lan_host = f"192.168.10.88:{port}"
+            try:
+                # 1. Public UI & auth status work with LAN Host header
+                req_status = Request(
+                    base + "/api/auth/status",
+                    headers={"Host": lan_host},
+                )
+                with urlopen(req_status, timeout=5) as rs:
+                    st = json.loads(rs.read())
+                self.assertTrue(st["authRequired"])
+                self.assertFalse(st["authenticated"])
+                self.assertTrue(st["lan"]["lanActive"])
+
+                # 2. Protected endpoint returns 401 without token/cookie
+                req_unauth = Request(base + "/api/settings", headers={"Host": lan_host})
+                with self.assertRaises(HTTPError) as ctx401:
+                    urlopen(req_unauth, timeout=5)
+                self.assertEqual(ctx401.exception.code, 401)
+                ctx401.exception.close()
+
+                # 3. Cross-site Origin mismatch returns 403 CSRF rejection
+                req_csrf = Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"token": "team-secret-8899"}).encode(),
+                    headers={
+                        "Host": lan_host,
+                        "Origin": "http://evil.attacker.example",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with self.assertRaises(HTTPError) as ctx403:
+                    urlopen(req_csrf, timeout=5)
+                self.assertEqual(ctx403.exception.code, 403)
+                ctx403.exception.close()
+
+                # 4. Wrong token returns 401
+                req_bad_login = Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"token": "wrong-pass"}).encode(),
+                    headers={"Host": lan_host, "Content-Type": "application/json"},
+                )
+                with self.assertRaises(HTTPError) as ctx_bad:
+                    urlopen(req_bad_login, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 401)
+                ctx_bad.exception.close()
+
+                # 5. Correct token returns signed HttpOnly cookie (never exposing raw secret)
+                req_ok_login = Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"token": "team-secret-8899"}).encode(),
+                    headers={"Host": lan_host, "Content-Type": "application/json"},
+                )
+                with urlopen(req_ok_login, timeout=5) as rl:
+                    set_cookie = rl.headers.get("Set-Cookie", "")
+                    login_body = json.loads(rl.read())
+                self.assertTrue(login_body["ok"])
+                self.assertIn("hub_session=", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertNotIn("team-secret-8899", set_cookie)
+                cookie_pair = set_cookie.split(";", 1)[0]
+
+                # 6. Session cookie grants access to protected endpoints
+                req_with_cookie = Request(
+                    base + "/api/settings",
+                    headers={"Host": lan_host, "Cookie": cookie_pair},
+                )
+                with urlopen(req_with_cookie, timeout=5) as r_ok:
+                    settings_data = json.loads(r_ok.read())
+                self.assertTrue(settings_data["lan"]["lanActive"])
+                self.assertTrue(settings_data["lan"]["tokenConfigured"])
+
+                # 7. REST API Bearer token header also authenticates without cookies
+                req_bearer = Request(
+                    base + "/api/v1/history",
+                    headers={
+                        "Host": lan_host,
+                        "Authorization": "Bearer team-secret-8899",
+                    },
+                )
+                with urlopen(req_bearer, timeout=5) as rb:
+                    self.assertEqual(rb.status, 200)
+
+                # 8. Saving new DPAPI LAN passcode persists encrypted (no plaintext in SQLite)
+                req_save_tok = Request(
+                    base + "/api/settings",
+                    data=json.dumps(
+                        {
+                            "lan_share_enabled": True,
+                            "lan_access_token": "dpapi-new-lan-pass-9922",
+                        }
+                    ).encode(),
+                    headers={
+                        "Host": lan_host,
+                        "Cookie": cookie_pair,
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urlopen(req_save_tok, timeout=5) as rs_tok:
+                    self.assertEqual(rs_tok.status, 200)
+                self.assertNotIn(b"dpapi-new-lan-pass-9922", self.db_path.read_bytes())
+                # Old session cookie is automatically invalidated when passcode rotates!
+                with self.assertRaises(HTTPError) as ctx_rot:
+                    urlopen(req_with_cookie, timeout=5)
+                self.assertEqual(ctx_rot.exception.code, 401)
+                ctx_rot.exception.close()
+            finally:
+                srv.shutdown()
+                t.join()
+
 
 if __name__ == "__main__":
     unittest.main()
