@@ -124,6 +124,19 @@ def html_to_compact_blocks(
         lines.append(compact)
 
     joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    # If page has long top navigation/category menus before the main data table, keep top context + price/table lines
+    head_budget = max_chars // 2
+    head_part = joined[:head_budget]
+    tail_lines = [
+        ln
+        for ln in joined[head_budget:].splitlines()
+        if ("|" in ln or _PRICE_SIGNAL_RE.search(ln))
+    ]
+    if tail_lines:
+        tail_part = "\n".join(tail_lines)[: max_chars - head_budget - 2]
+        return f"{head_part}\n{tail_part}"[:max_chars]
     return joined[:max_chars]
 
 

@@ -194,6 +194,7 @@ def build_scraping_graph(runtime: HubRuntime):
             list(state.get("raw_offers") or []),
             already_inspected=already,
             max_per_product=int(state.get("max_details_per_product", 2)),
+            enabled_channels=list(state.get("enabled_channels") or []),
         )
         new_urls = sorted(
             already | {str(c.get("url") or "") for c in candidates if c.get("url")}
@@ -225,6 +226,7 @@ def build_scraping_graph(runtime: HubRuntime):
             list(state.get("raw_offers") or []),
             already_inspected=done_urls,
             max_per_product=int(state.get("max_details_per_product", 2)),
+            enabled_channels=list(state.get("enabled_channels") or []),
         )
         if not candidates:
             return "verifier"
@@ -388,10 +390,10 @@ def execute_multi_agent_task(
 ) -> dict[str, Any]:
     """Run the 4-stage multi-agent scraping pipeline with persistent browser reuse & SQLite cache."""
     channels = enabled_channels or ["search_grounding", "public_b2b", "browser_jd"]
+    # Only launch browser pool when user actually selected at least one browser/direct_url channel or direct URLs!
     needs_browser = (
         any(ch.startswith("browser_") or ch == "direct_url" for ch in channels)
         or bool(direct_urls)
-        or bool(deep_detail and find_local_chromium_binary())
     )
 
     llm_client = llm or LLMClient()

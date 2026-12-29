@@ -124,6 +124,24 @@ def probe_ollama_server(
         }
 
 
+DOMESTIC_DIRECT_LLM_HOSTS = (
+    "aliyuncs.com",
+    "deepseek.com",
+    "127.0.0.1",
+    "localhost",
+)
+
+
+def _should_bypass_env_proxy(base_url: str) -> bool:
+    """Bypass Windows system HTTP proxies for domestic Chinese cloud LLM APIs & LAN hosts."""
+    host = (urlsplit(base_url or "").hostname or "").lower()
+    if not host:
+        return False
+    if any(h in host for h in DOMESTIC_DIRECT_LLM_HOSTS):
+        return True
+    return host.startswith(("192.168.", "10.", "172."))
+
+
 class LLMClient:
     """Lightweight OpenAI-compatible client supporting structured JSON and Qwen online search."""
 
@@ -288,7 +306,42 @@ class LLMClient:
                     f"未配置 {provider} API Key，请在面板设置中填入云端密钥，或切换为局域网 Ollama 模型。"
                 )
 
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=1)
+        bypass_proxy = _should_bypass_env_proxy(base_url)
+        http_cli = httpx.Client(timeout=90.0, trust_env=not bypass_proxy)
+        client = OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=90.0,
+            max_retries=1,
+            http_client=http_cli,
+        )
+
+        try:
+            return self._chat_json_with_openai(
+                client,
+                system_prompt,
+                content,
+                actual_provider=actual_provider,
+                model=model,
+                enable_search=enable_search,
+                temperature=temperature,
+                on_chunk=on_chunk,
+            )
+        finally:
+            http_cli.close()
+
+    def _chat_json_with_openai(
+        self,
+        client: OpenAI,
+        system_prompt: str,
+        content: str,
+        *,
+        actual_provider: str,
+        model: str,
+        enable_search: bool,
+        temperature: float,
+        on_chunk: StreamChunkCallback | None,
+    ) -> dict[str, Any]:
 
         if enable_search and actual_provider == "qwen":
             # DashScope online search attempts with graceful fallback
@@ -454,7 +507,10 @@ class LLMClient:
             notified_sources = False
             last_emit_t = 0.0
 
-            with httpx.Client(timeout=90.0) as http:
+            with httpx.Client(
+                timeout=90.0,
+                trust_env=not _should_bypass_env_proxy(native_url),
+            ) as http:
                 with http.stream("POST", native_url, headers=headers, json=body_sse) as resp:
                     if resp.status_code != 200:
                         parsed = self.chat_json(
@@ -511,7 +567,10 @@ class LLMClient:
             },
             "parameters": params,
         }
-        with httpx.Client(timeout=90.0) as http:
+        with httpx.Client(
+            timeout=90.0,
+            trust_env=not _should_bypass_env_proxy(native_url),
+        ) as http:
             resp = http.post(native_url, headers=headers, json=body)
         if resp.status_code != 200:
             # Fallback to compatible mode if custom proxy does not expose native path

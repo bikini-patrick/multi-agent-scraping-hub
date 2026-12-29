@@ -13,9 +13,17 @@ from schemas import PriceTier, SkuVariant
 from tools.dom_cleaner import valid_http_url
 
 PRICE_RE = re.compile(r"(?:[¥￥]|RMB|CNY)\s*(\d+(?:,\d{3})*(?:\.\d+)?)", re.IGNORECASE)
-PLAIN_PRICE_RE = re.compile(r"(?<!\d)(\d+(?:\.\d{1,4}))\s*元(?:\s*/\s*([^\s,，。；;|]{1,8}))?")
+PLAIN_PRICE_RE = re.compile(
+    r"(?<!\d)(\d+(?:,\d{3})*(?:\.\d{1,4})?)\s*元(?:\s*/\s*([^\s,，。；;|]{1,8}))?"
+)
 MOQ_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([袋包桶千克kg公斤吨件个支箱瓶斤]{1,3})\s*起(?:批|订|售|购)")
 OFFER_1688_RE = re.compile(r"detail\.1688\.com/offer/(\d+)\.html")
+COMPANY_NAME_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z0-9（）()]{4,30}(?:有限责任公司|有限公司|制品厂|塑料厂|化工厂|材料厂|加工厂|电器厂|五金厂|包装厂|陶瓷厂|商行|经营部|塑胶行))"
+)
+CARD_NOISE_TAIL_RE = re.compile(
+    r"\s*(?:\d+小时发货|退货包运费|包邮|已售[^\s]{1,12}|成交[^\s]{1,12}|回头率[:：]?\s*\d+%?|诚信通\s*\d+年).*$"
+)
 TAOBAO_ID_RE = re.compile(r"(?:item\.taobao\.com|detail\.tmall\.com)/item\.htm\?[^\"'<>]*?\bid=(\d+)")
 NET_WEIGHT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(千克|公斤|kg|克|g|吨|t|斤)(?![a-zA-Z])", re.IGNORECASE)
 
@@ -588,9 +596,11 @@ def extract_1688_search_cards(html: str, max_items: int = 6) -> list[dict[str, A
             any_titled = card.select_one("[title]")
             if any_titled:
                 title = _clean_space(str(any_titled.get("title") or ""))
-        # Strip leading/trailing price noise if anchor wrapped whole card
+        # Strip leading/trailing price noise and shipping badges if anchor wrapped whole card
+        title = _clean_space(re.sub(r"([¥￥])\s*(\d+)\s*\.\s*(\d{1,4})", r"\1\2.\3", title))
         title = re.sub(r"^[¥￥]\s*\d+(?:\.\d+)?\s*", "", title).strip()
         title = re.split(r"\s*[¥￥]\s*\d", title, maxsplit=1)[0].strip()
+        title = CARD_NOISE_TAIL_RE.sub("", title).strip()
         if len(title) < 4:
             continue
 
@@ -633,6 +643,10 @@ def extract_1688_search_cards(html: str, max_items: int = 6) -> list[dict[str, A
             if shop_el
             else ""
         )[:80]
+        if not shop_str:
+            cm = COMPANY_NAME_RE.search(card_text)
+            if cm:
+                shop_str = cm.group(1).strip()[:80]
 
         seen_ids.add(offer_id)
         results.append(
@@ -821,6 +835,113 @@ def try_hybrid_list_extraction(
     if channel == "browser_taobao":
         return extract_taobao_search_cards(html, max_items=max_items)
     return []
+
+
+def extract_100ppi_table_offers(
+    html: str,
+    *,
+    base_url: str = "https://www.100ppi.com/mprice/",
+    target_spec: str = "",
+    max_items: int = 5,
+) -> list[dict[str, Any]]:
+    """Zero-token extractor for 生意社 (`www.100ppi.com/mprice/plist-*.html`) live spot price tables."""
+    if not html or "<table" not in html.lower():
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    spec_tokens = [
+        tok.lower()
+        for tok in re.split(r"[\s,，/／;；|()（）\-]+", target_spec or "")
+        if len(tok.strip()) >= 2 and tok.strip() not in ("注塑级", "拉丝级", "工业级", "食品级", "国标")
+    ]
+    soft_tokens = [
+        tok.lower()
+        for tok in re.split(r"[\s,，/／;；|()（）\-]+", target_spec or "")
+        if len(tok.strip()) >= 2
+    ]
+
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    seen_urls: set[str] = set()
+
+    for tb in soup.find_all("table"):
+        trs = tb.find_all("tr")
+        if len(trs) < 2:
+            continue
+        header_cells = [_clean_space(c.get_text(" ", strip=True)) for c in trs[0].find_all(["th", "td"])]
+        if not any("报价" in h or "价格" in h for h in header_cells):
+            continue
+
+        for tr in trs[1:60]:
+            tds = tr.find_all("td")
+            if len(tds) < 4:
+                continue
+            cols = [_clean_space(td.get_text(" ", strip=True)) for td in tds]
+            prod_col = cols[0]
+            spec_col = cols[1] if len(cols) > 1 else ""
+            brand_col = cols[2] if len(cols) > 2 else ""
+            quote_col = cols[3] if len(cols) > 3 else ""
+            region_col = cols[5] if len(cols) > 5 else ""
+            dealer_col = re.sub(r"\s*VIP\s*$", "", cols[6] if len(cols) > 6 else "", flags=re.IGNORECASE).strip()
+            date_col = cols[7] if len(cols) > 7 else ""
+
+            pm = PLAIN_PRICE_RE.search(quote_col) or PRICE_RE.search(quote_col)
+            if not pm:
+                continue
+            price_num = float(pm.group(1).replace(",", ""))
+            if price_num <= 0:
+                continue
+            unit_str = "吨"
+            if "/" in quote_col:
+                u_part = quote_col.split("/", 1)[1].strip()
+                if u_part:
+                    unit_str = u_part[:8]
+
+            detail_url = ""
+            for a in tr.find_all("a", href=True):
+                href = str(a.get("href") or "")
+                full_u = valid_http_url(urljoin(base_url, href))
+                if full_u and "detail-" in full_u:
+                    detail_url = full_u
+                    break
+                if full_u and not detail_url:
+                    detail_url = full_u
+            detail_url = detail_url or base_url
+            if detail_url in seen_urls:
+                continue
+
+            row_hay = f"{prod_col} {spec_col} {brand_col}".lower()
+            if spec_tokens and not any(st in row_hay for st in spec_tokens):
+                score = 0
+            else:
+                score = 10 + sum(3 for st in soft_tokens if st in row_hay)
+
+            seen_urls.add(detail_url)
+            spec_parts = [p for p in (spec_col, brand_col, region_col, date_col) if p]
+            title_parts = [p for p in (brand_col, prod_col, spec_col) if p]
+            candidates.append(
+                (
+                    score,
+                    {
+                        "platform_label": "生意社现货",
+                        "title": " ".join(title_parts)[:160] or prod_col,
+                        "price_text": quote_col[:60],
+                        "price_cny": price_num,
+                        "unit": unit_str,
+                        "spec": " · ".join(spec_parts)[:120],
+                        "moq": "",
+                        "shop_name": dealer_col[:80],
+                        "url": detail_url,
+                        "extraction_method": "hybrid_dom",
+                    },
+                )
+            )
+
+    if not candidates:
+        return []
+    matched_grade = [c for sc, c in candidates if sc >= 10]
+    if matched_grade:
+        return matched_grade[:max_items]
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return [c for _, c in candidates[:max_items]]
 
 
 def extract_so_organic_snippets(html: str, max_cards: int = 10) -> list[dict[str, str]]:

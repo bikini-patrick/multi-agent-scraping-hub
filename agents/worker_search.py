@@ -6,12 +6,16 @@ import inspect
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote
 
 import httpx
 
 from agents.worker_browser import _matches_product_tokens
-from agents.worker_public import _clean_b2b_keyword, _infer_public_1688_card_unit
+from agents.worker_public import (
+    _clean_b2b_keyword,
+    _infer_public_1688_card_unit,
+    normalize_extracted_price_and_unit,
+)
 from llm_client import LLMClient, chat_json_compat
 from schemas import RawProductOffer, SubTask, now_iso
 from tools.dom_cleaner import (
@@ -56,13 +60,13 @@ def _fetch_domestic_search_snippets(
     product_name: str,
     *,
     max_chars: int = 12000,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Collect real price-bearing search snippets & direct B2B URLs without short-circuiting on 0-price pages."""
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect price-bearing search snippets, verified snippet source refs, and distinct 1688 `/kq/` cards."""
     kw = _clean_b2b_keyword(query, product_name)
+    core_name = _clean_b2b_keyword(product_name, kw)
     search_urls = [
         f"https://www.so.com/s?q={quote(kw + ' 价格 报价 site:gys.cn')}",
-        f"https://www.so.com/s?q={quote(kw + ' 批发 报价 价格 元')}",
-        f"https://www.bing.com/search?q={quote_plus(kw + ' 批发 报价 价格')}&mkt=zh-CN",
+        f"https://www.so.com/s?q={quote(kw + ' 现货 报价 元')}",
     ]
     headers = {
         "User-Agent": (
@@ -72,7 +76,9 @@ def _fetch_domestic_search_snippets(
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
     collected_blocks: list[str] = []
+    snippet_sources: list[dict[str, Any]] = []
     fallback_1688_cards: list[dict[str, Any]] = []
+    so_rate_limited = False
 
     with httpx.Client(
         timeout=12.0,
@@ -81,56 +87,82 @@ def _fetch_domestic_search_snippets(
         trust_env=False,
     ) as client:
         for u in search_urls:
+            if so_rate_limited and "so.com/" in u:
+                continue
             try:
                 req_headers = {"Referer": "https://www.so.com/"} if "so.com/" in u else None
                 resp = client.get(u, headers=req_headers)
                 if resp.status_code >= 400:
                     continue
                 final_u = str(resp.url).lower()
-                if "captcha" in final_u or "antip" in final_u:
+                if any(g in final_u for g in ("captcha", "qcaptcha", "antip", "verify")):
+                    if "so.com" in final_u:
+                        so_rate_limited = True
                     continue
                 html_txt = decode_html_bytes(resp.content, getattr(resp, "encoding", None))
+                if "访问异常页面" in html_txt[:600]:
+                    so_rate_limited = True
+                    continue
                 if "so.com/s" in final_u:
                     cards = extract_so_organic_snippets(html_txt, max_cards=8)
                     if cards:
-                        card_txt = "\n".join(
-                            f"- [{c['title']}]({c['url']})\n  {c['snippet']}" for c in cards
-                        )
-                        # Only accept blocks that actually contain real price digits!
+                        numbered_lines: list[str] = []
+                        for c in cards:
+                            ref_no = len(snippet_sources) + 1
+                            site_lbl = "供应商网" if "gys.cn" in c["url"] else "公开搜索源"
+                            snippet_sources.append(
+                                {
+                                    "index": ref_no,
+                                    "title": c["title"],
+                                    "url": c["url"],
+                                    "site_name": site_lbl,
+                                }
+                            )
+                            numbered_lines.append(
+                                f"- [ref_{ref_no}] [{c['title']}]({c['url']})\n  {c['snippet']}"
+                            )
+                        card_txt = "\n".join(numbered_lines)
                         if extract_price_dense_blocks(card_txt, max_chars=2500):
                             collected_blocks.append(card_txt)
-                else:
-                    cleaned = html_to_compact_blocks(
-                        html_txt, base_url=str(resp.url), max_chars=max_chars // 2
-                    )
-                    if extract_price_dense_blocks(cleaned, max_chars=2000):
-                        collected_blocks.append(cleaned)
 
-                if sum(len(b) for b in collected_blocks) >= 3200:
+                if sum(len(b) for b in collected_blocks) >= 2600:
                     break
             except httpx.HTTPError:
                 continue
 
-        # Safety net: if search engines yielded 0 price-bearing snippets, check 1688 public SEO price directory
-        if not collected_blocks:
-            gbk_hex = kw.encode("gb18030", errors="ignore").hex().upper()
-            if gbk_hex:
-                try:
-                    r1688 = client.get(f"https://www.1688.com/jiage/-{gbk_hex}.html")
-                    if r1688.status_code == 200:
+        # Multi-source diversity & rate-limit resilience:
+        # Query 1688 public `/kq/` cross-border/spot directory (page 2 first so offers differ from `public_b2b` `/jiage/` page 1!)
+        if not collected_blocks or len(snippet_sources) < 3:
+            for cand_kw in dict.fromkeys([kw, core_name]):
+                gbk_hex = (cand_kw or "").encode("gb18030", errors="ignore").hex().upper()
+                if not gbk_hex:
+                    continue
+                for kq_url in (
+                    f"https://s.1688.com/kq/-{gbk_hex}.html?currentPage=2",
+                    f"https://s.1688.com/kq/-{gbk_hex}.html",
+                ):
+                    try:
+                        r1688 = client.get(kq_url)
+                        if r1688.status_code != 200:
+                            continue
                         raw_cards = extract_1688_search_cards(
                             decode_html_bytes(r1688.content, r1688.encoding),
                             max_items=6,
                         )
-                        fallback_1688_cards = [
+                        matched = [
                             c
                             for c in raw_cards
-                            if _matches_product_tokens(c.get("title", ""), product_name, kw)
+                            if _matches_product_tokens(c.get("title", ""), product_name, cand_kw)
                         ]
-                except httpx.HTTPError:
-                    pass
+                        if matched:
+                            fallback_1688_cards = matched
+                            break
+                    except httpx.HTTPError:
+                        continue
+                if fallback_1688_cards:
+                    break
 
-    return "\n\n".join(collected_blocks)[:max_chars], fallback_1688_cards
+    return "\n\n".join(collected_blocks)[:max_chars], snippet_sources, fallback_1688_cards
 
 
 def _match_verified_source_url(
@@ -198,11 +230,20 @@ def run_search_worker(
         try:
             if on_progress:
                 on_progress(f"正在发起全网实时检索：{subtask.search_query}…")
+            clean_sq = re.sub(
+                r"\b\d+(?:\.\d+)?\s*(?:kg|千克|公斤|吨|个|件|台|支|袋|桶)\b",
+                " ",
+                subtask.search_query,
+                flags=re.IGNORECASE,
+            )
+            clean_sq = re.sub(r"\s+", " ", clean_sq).strip() or subtask.product_name
+            if "价" not in clean_sq:
+                clean_sq = f"{clean_sq} 现货报价"
             payload = {
                 "product_name": subtask.product_name,
                 "target_spec": subtask.target_spec,
                 "target_unit": subtask.target_unit,
-                "search_query": f"{subtask.search_query} 现货批发报价 {subtask.target_unit}",
+                "search_query": clean_sq,
                 "max_items": subtask.max_items,
             }
             if hasattr(llm, "qwen_search_with_sources"):
@@ -243,46 +284,47 @@ def run_search_worker(
                     enable_search=True,
                     on_chunk=(lambda _r, p: on_progress(p)) if on_progress else None,
                 )
-            qwen_search_succeeded = True
+                qwen_search_succeeded = bool(raw_result.get("offers"))
         except Exception:
             # Fall back to domestic direct search if DashScope online search encounters a network/proxy error
             qwen_search_succeeded = False
 
+    direct_supplement_offers: list[dict[str, Any]] = []
     if not qwen_search_succeeded:
         if on_progress:
-            on_progress(f"正在抓取国内公开搜索与 B2B 索引：{subtask.search_query}…")
+            on_progress(f"正在抓取国内公开搜索与现货索引：{subtask.search_query}…")
         snippet_cap = 6500 if provider == "ollama" else 12000
-        snippets, direct_cards = _fetch_domestic_search_snippets(
+        snippets, snippet_sources, direct_cards = _fetch_domestic_search_snippets(
             subtask.search_query,
             subtask.product_name,
             max_chars=snippet_cap,
         )
-        if not snippets and direct_cards:
+        for c in direct_cards[: subtask.max_items]:
+            u_fix, nw_kg = _infer_public_1688_card_unit(c, subtask.target_unit)
+            direct_supplement_offers.append(
+                RawProductOffer(
+                    task_id=subtask.task_id,
+                    product_name=subtask.product_name,
+                    channel=subtask.channel,
+                    platform_label="1688现货索引",
+                    title=c["title"],
+                    price_text=f"¥{c['price_cny']:g}/{u_fix}",
+                    price_cny=c["price_cny"],
+                    unit=u_fix,
+                    spec=f"{nw_kg:g}kg/件" if nw_kg and nw_kg > 1 else "",
+                    moq=c.get("moq", ""),
+                    net_weight_kg=nw_kg,
+                    shop_name=c.get("shop_name", ""),
+                    url=c["url"],
+                    extraction_method="hybrid_dom",
+                    raw_snippet=f"retrieved_at={now_iso()}",
+                ).model_dump()
+            )
+
+        if not snippets and direct_supplement_offers:
             if on_progress:
-                on_progress(f"检索命中 {len(direct_cards)} 条公开现货目录报价")
-            out_direct = []
-            for c in direct_cards[: subtask.max_items]:
-                u_fix, nw_kg = _infer_public_1688_card_unit(c, subtask.target_unit)
-                out_direct.append(
-                    RawProductOffer(
-                        task_id=subtask.task_id,
-                        product_name=subtask.product_name,
-                        channel=subtask.channel,
-                        platform_label="1688公开索引",
-                        title=c["title"],
-                        price_text=f"¥{c['price_cny']:g}/{u_fix}",
-                        price_cny=c["price_cny"],
-                        unit=u_fix,
-                        spec=f"{nw_kg:g}kg/件" if nw_kg and nw_kg > 1 else "",
-                        moq=c.get("moq", ""),
-                        net_weight_kg=nw_kg,
-                        shop_name=c.get("shop_name", ""),
-                        url=c["url"],
-                        extraction_method="hybrid_dom",
-                        raw_snippet=f"retrieved_at={now_iso()}",
-                    ).model_dump()
-                )
-            return out_direct, ""
+                on_progress(f"检索命中 {len(direct_supplement_offers)} 条公开现货索引报价")
+            return direct_supplement_offers[: subtask.max_items], ""
 
         if not snippets:
             if raw_result.get("offers") is not None and provider == "qwen" and qwen_key:
@@ -292,7 +334,7 @@ def run_search_worker(
         if provider == "ollama":
             snippets = extract_price_dense_blocks(snippets, max_chars=2000)
             if not snippets:
-                return [], ""
+                return direct_supplement_offers[: subtask.max_items], ""
         if on_progress:
             on_progress(f"已筛出含价核心片段（{len(snippets)} 字），正在流式提取报价…")
         payload = {
@@ -301,7 +343,7 @@ def run_search_worker(
             "target_unit": subtask.target_unit,
             "search_page_content": snippets,
         }
-        search_sources = []
+        search_sources = snippet_sources
         raw_result = chat_json_compat(
             llm,
             SEARCH_EXTRACT_PROMPT,
@@ -322,21 +364,16 @@ def run_search_worker(
             allowed_urls.add(u)
 
     offers: list[dict[str, Any]] = []
+    seen_offer_urls: set[str] = set()
     for item in (raw_result.get("offers") or [])[: subtask.max_items]:
         if not isinstance(item, dict):
             continue
         title = re.sub(r"\[ref_\d+\]", "", str(item.get("title") or "")).strip()
-        price_val = item.get("price_cny")
-        price_num = (
-            float(price_val)
-            if isinstance(price_val, (int, float))
-            and not isinstance(price_val, bool)
-            and price_val > 0
-            else None
+        price_num, price_text, clean_unit = normalize_extracted_price_and_unit(
+            item.get("price_cny"),
+            str(item.get("price_text") or ""),
+            str(item.get("unit") or ""),
         )
-        price_text = re.sub(
-            r"\[ref_\d+\]", "", str(item.get("price_text") or "")
-        ).strip()
         if not title or (price_num is None and not price_text):
             continue
 
@@ -346,7 +383,7 @@ def run_search_worker(
             resolved_url, resolved_site = _match_verified_source_url(
                 item, by_index, search_sources
             )
-            # Only trust model-output URL if it matches one of DashScope's real retrieved URLs
+            # Only trust model-output URL if it matches one of retrieved source URLs
             candidate_url = valid_http_url(str(item.get("url") or ""))
             if not resolved_url and candidate_url in allowed_urls:
                 resolved_url = candidate_url
@@ -354,18 +391,20 @@ def run_search_worker(
             resolved_url = valid_http_url(str(item.get("url") or ""))
 
         plat = str(item.get("platform_label") or "").strip()
-        if (not plat or plat == "联网检索") and resolved_site:
+        if (not plat or plat in ("联网检索", "公开搜索源")) and resolved_site:
             plat = resolved_site
 
+        if resolved_url:
+            seen_offer_urls.add(resolved_url)
         offer = RawProductOffer(
             task_id=subtask.task_id,
             product_name=subtask.product_name,
             channel=subtask.channel,
             platform_label=(plat or "联网检索")[:40],
             title=title[:200],
-            price_text=price_text[:80],
+            price_text=price_text,
             price_cny=price_num,
-            unit=str(item.get("unit") or "").strip()[:30],
+            unit=clean_unit,
             spec=str(item.get("spec") or "").strip()[:120],
             moq=str(item.get("moq") or "").strip()[:60],
             shop_name=str(item.get("shop_name") or "").strip()[:80],
@@ -373,4 +412,13 @@ def run_search_worker(
             raw_snippet=f"retrieved_at={now_iso()}",
         )
         offers.append(offer.model_dump())
-    return offers, ""
+
+    # Top up with distinct 0-token spot cards if search snippets yielded fewer than max_items
+    for sup in direct_supplement_offers:
+        if len(offers) >= subtask.max_items:
+            break
+        if sup.get("url") and sup["url"] not in seen_offer_urls:
+            seen_offer_urls.add(sup["url"])
+            offers.append(sup)
+
+    return offers[: subtask.max_items], ""

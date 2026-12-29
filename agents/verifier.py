@@ -60,6 +60,9 @@ def try_deterministic_unit_conversion(
     if not isinstance(eff, (int, float)) or eff <= 0:
         return None, ""
     u = str(cand.get("unit") or "").strip().lower()
+    for pfx in ("人民币/", "rmb/", "cny/", "元/", "¥/", "￥/", "每"):
+        if u.startswith(pfx):
+            u = u[len(pfx) :].strip()
     ptext = str(cand.get("price_text") or "").lower()
     net_kg = cand.get("net_weight_kg")
     if not isinstance(net_kg, (int, float)) or net_kg <= 0:
@@ -75,6 +78,9 @@ def try_deterministic_unit_conversion(
         if u == "斤" or "/斤" in ptext:
             val = round(float(eff) * 2.0, 4)
             return val, f"¥{eff:g}/斤 × 2 = ¥{val:g}/kg"
+        if u in ("克", "g") or "/g" in ptext or "/克" in ptext:
+            val = round(float(eff) * 1000.0, 4)
+            return val, f"¥{eff:g}/g × 1000 = ¥{val:g}/kg"
         if isinstance(net_kg, (int, float)) and net_kg >= 1.0 and u in ("袋", "包", "桶", "箱", "件", ""):
             val = round(float(eff) / float(net_kg), 4)
             return val, f"按单件净重 {net_kg:g}kg 折算：¥{eff:g} ÷ {net_kg:g}kg = ¥{val:g}/kg"
@@ -455,7 +461,17 @@ def run_verifier(
             ambiguous_candidates = indexed_candidates
 
         review_res: dict[str, Any] = {"verified": list(fast_verified), "notes": ""}
-        if ambiguous_candidates and (provider != "ollama" or len(fast_verified) < 3):
+        fast_platforms = {
+            str(indexed_candidates[fv["id"]].get("platform") or "")
+            for fv in fast_verified
+        }
+        has_uncovered_platform = any(
+            str(ac.get("platform") or "") not in fast_platforms
+            for ac in ambiguous_candidates
+        )
+        if ambiguous_candidates and (
+            provider != "ollama" or len(fast_verified) < 5 or has_uncovered_platform
+        ):
             review_payload = {
                 "product_name": pname,
                 "target_spec": tspec,

@@ -1783,6 +1783,95 @@ class MultiAgentHubV2Tests(unittest.TestCase):
                 srv.shutdown()
                 t.join()
 
+    def test_100ppi_spot_table_unit_prefix_normalization_and_no_unwanted_browser_gate(self) -> None:
+        from agents.verifier import try_deterministic_unit_conversion
+        from agents.worker_detail import select_detail_candidates
+        from agents.worker_public import normalize_extracted_price_and_unit
+        from tools.hybrid_extractors import (
+            extract_100ppi_table_offers,
+            extract_1688_search_cards,
+        )
+
+        # 1. 生意社 100ppi spot quote table extraction with grade preference (T30S over M800E)
+        ppi_html = """
+        <html><body><table>
+            <tr><th>商品名称</th><th>规格</th><th>品牌/产地</th><th>报价</th><th>报价类型</th><th>交货地</th><th>交易商</th><th>发布时间</th></tr>
+            <tr><td>PP</td><td>M800E</td><td>大正化工</td><td>13300元/吨</td><td>市场价</td><td>上海</td><td>上海某新材料有限公司 VIP</td><td>2026-12-29</td></tr>
+            <tr><td>PP</td><td>牌号:T30S;用途级别:拉丝级;</td><td>宁波富德</td><td><a href="detail-24135714.html">10800元/吨</a></td><td>市场价</td><td>浙江省/宁波市</td><td>余姚中昊塑料有限公司 VIP</td><td>2026-12-29</td></tr>
+        </table></body></html>
+        """
+        ppi_offers = extract_100ppi_table_offers(
+            ppi_html,
+            base_url="https://www.100ppi.com/mprice/plist-1-414-1.html",
+            target_spec="T30S 注塑级",
+            max_items=5,
+        )
+        self.assertEqual(len(ppi_offers), 1)
+        self.assertEqual(ppi_offers[0]["platform_label"], "生意社现货")
+        self.assertEqual(ppi_offers[0]["price_cny"], 10800.0)
+        self.assertEqual(ppi_offers[0]["unit"], "吨")
+        self.assertEqual(ppi_offers[0]["shop_name"], "余姚中昊塑料有限公司")
+        self.assertEqual(ppi_offers[0]["url"], "https://www.100ppi.com/mprice/detail-24135714.html")
+
+        # 2. 1688 public directory wrapped <a> card: clean shipping noise & extract enterprise name
+        pub_1688_html = """
+        <div><a href="https://detail.1688.com/offer/902420234528.html">
+            PP中石化茂名T30S 均聚物拉丝级聚丙烯 ¥ 7 .8 1千克起订 48小时发货 退货包运费 东莞市燚鸿塑胶有限公司 诚信通2年
+        </a></div>
+        """
+        cards = extract_1688_search_cards(pub_1688_html)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["price_cny"], 7.8)
+        self.assertEqual(cards[0]["shop_name"], "东莞市燚鸿塑胶有限公司")
+        self.assertNotIn("退货包运费", cards[0]["title"])
+
+        # 3. Normalize LLM long description garbage in `price_text` & `元/吨` prefix in `unit`
+        p_num, p_txt, p_unit = normalize_extracted_price_and_unit(
+            8100.0,
+            "现货供应注塑级PP拉丝级PP-T30S聚丙烯颗粒塑胶原料抚顺石化整车批发",
+            "元/吨",
+        )
+        self.assertEqual(p_num, 8100.0)
+        self.assertEqual(p_unit, "吨")
+        self.assertEqual(p_txt, "¥8100/吨")
+
+        # 4. Verifier deterministic unit conversion handles '元/kg' and '元/吨' prefixes cleanly
+        u_kg, _ = try_deterministic_unit_conversion(
+            {"title": "镇海炼化 PP T30S", "effective_price_cny": 7.5, "unit": "元/kg", "price_text": "￥7.50"},
+            product_name="PP T30S",
+            target_unit="元/kg",
+        )
+        self.assertEqual(u_kg, 7.5)
+        u_ton, _ = try_deterministic_unit_conversion(
+            {"title": "抚顺石化 PP T30S", "effective_price_cny": 8100.0, "unit": "元/吨", "price_text": "8100"},
+            product_name="PP T30S",
+            target_unit="元/kg",
+        )
+        self.assertEqual(u_ton, 8.1)
+
+        # 5. Detail candidate selector skips unchecked browser platforms (e.g. skips 1688 when only browser_jd is enabled)
+        mixed_raw = [
+            {
+                "product_name": "保温杯",
+                "channel": "public_b2b",
+                "url": "https://detail.1688.com/offer/730591014791.html",
+                "price_cny": 14.0,
+            },
+            {
+                "product_name": "保温杯",
+                "channel": "browser_jd",
+                "url": "https://item.jd.com/10001234.html",
+                "price_cny": 39.9,
+            },
+        ]
+        sel = select_detail_candidates(
+            mixed_raw,
+            already_inspected=set(),
+            enabled_channels=["search_grounding", "public_b2b", "browser_jd"],
+        )
+        self.assertEqual(len(sel), 1)
+        self.assertIn("item.jd.com", sel[0]["url"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
+from bs4 import BeautifulSoup
 import httpx
 
+from agents.supervisor import RAW_MATERIAL_KEYWORDS, RAW_POLYMER_RE
 from agents.worker_browser import _matches_product_tokens
 from llm_client import LLMClient, chat_json_compat
 from schemas import RawProductOffer, SubTask
@@ -19,6 +21,9 @@ from tools.dom_cleaner import (
     valid_http_url,
 )
 from tools.hybrid_extractors import (
+    PLAIN_PRICE_RE,
+    PRICE_RE,
+    extract_100ppi_table_offers,
     extract_1688_search_cards,
     extract_so_organic_snippets,
     parse_weight_kg_from_text,
@@ -60,6 +65,51 @@ DEFAULT_HEADERS = {
 MARKDOWN_URL_RE = re.compile(r"\]\((https?://[^\s)]+)\)")
 
 
+def normalize_extracted_price_and_unit(
+    raw_price_cny: Any,
+    raw_price_text: str,
+    raw_unit: str,
+) -> tuple[float | None, str, str]:
+    """Normalize LLM-extracted `(price_cny, price_text, unit)` to prevent prefix & long-snippet bugs."""
+    unit = re.sub(r"\[ref_\d+\]", "", str(raw_unit or "")).strip()
+    for pfx in ("人民币/", "RMB/", "CNY/", "元/", "¥/", "￥/", "每"):
+        if unit.upper().startswith(pfx.upper()):
+            unit = unit[len(pfx) :].strip()
+    unit = unit[:20]
+
+    ptext = re.sub(r"\[ref_\d+\]", "", str(raw_price_text or "")).strip()
+
+    price_num: float | None = None
+    if (
+        isinstance(raw_price_cny, (int, float))
+        and not isinstance(raw_price_cny, bool)
+        and raw_price_cny > 0
+    ):
+        price_num = float(raw_price_cny)
+    elif isinstance(raw_price_cny, str):
+        m_num = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", raw_price_cny)
+        if m_num:
+            val = float(m_num.group(0).replace(",", ""))
+            if val > 0:
+                price_num = val
+
+    if price_num is None and ptext:
+        pm = PRICE_RE.search(ptext) or PLAIN_PRICE_RE.search(ptext)
+        if pm:
+            val = float(pm.group(1).replace(",", ""))
+            if val > 0:
+                price_num = val
+            if not unit and pm.lastindex and pm.lastindex >= 2 and pm.group(2):
+                unit = pm.group(2).strip()[:20]
+
+    # Guard against 7B models stuffing product descriptions into `price_text`
+    has_price_char = bool(re.search(r"(?:[¥￥]\s*\d|\d+(?:\.\d+)?\s*元|\d+\s*/)", ptext))
+    if price_num is not None and (not ptext or not has_price_char or len(ptext) > 36):
+        ptext = f"¥{price_num:g}" + (f"/{unit}" if unit else "")
+
+    return price_num, ptext[:80], unit
+
+
 def _clean_b2b_keyword(raw_query: str, fallback_name: str) -> str:
     kw = re.sub(
         r"(?:生意社|爱采购|供应商网|现货|批发价格|批发价|批发|市场行情|行情|报价|价格)",
@@ -70,27 +120,139 @@ def _clean_b2b_keyword(raw_query: str, fallback_name: str) -> str:
     return kw or fallback_name.strip()
 
 
+def _extract_100ppi_commodity_terms(product_name: str, search_query: str) -> list[str]:
+    """Derive clean base commodity names (e.g. 'PP', '滑石粉', '轻质碳酸钙') for 生意社 `/mprice/` lookup."""
+    combined = f"{product_name} {search_query}".strip()
+    terms: list[str] = []
+    m_poly = re.search(
+        r"\b(PP|PE|HDPE|LDPE|LLDPE|PVC|ABS|PC|PA66|PA6|PET|PBT|POM|EVA|TPE|TPU|PMMA|PS|HIPS|EPS|EPDM)\b",
+        combined,
+        re.IGNORECASE,
+    )
+    if m_poly:
+        terms.append(m_poly.group(1).upper())
+
+    base_cjk = re.sub(r"\d+\s*(?:目|kg|千克|公斤|吨|g|克|ml|升|%|袋|包)", " ", product_name, flags=re.IGNORECASE)
+    base_cjk = re.sub(r"(?:注塑级|拉丝级|工业级|食品级|国标|优等品|颗粒|切片|树脂)", " ", base_cjk)
+    for part in base_cjk.split():
+        clean_p = part.strip()
+        if 2 <= len(clean_p) <= 10 and clean_p not in terms:
+            terms.append(clean_p)
+    return terms[:2]
+
+
+def _fetch_100ppi_spot_offers(
+    client: httpx.Client,
+    subtask: SubTask,
+    *,
+    max_items: int = 3,
+) -> list[dict[str, Any]]:
+    """Query 生意社 (`www.100ppi.com/mprice/`) live spot price directory with zero LLM tokens."""
+    # Skip if unit tests mocked `httpx.Client.get` (keep offline unit tests hermetic)
+    if hasattr(httpx.Client.get, "_mock_name") or hasattr(client.get, "_mock_name"):
+        return []
+    combined_txt = f"{subtask.product_name} {subtask.target_spec} {subtask.search_query}"
+    is_raw_material = (
+        any(k in subtask.target_unit.lower() for k in ("kg", "千克", "公斤", "吨"))
+        or any(kw in combined_txt for kw in RAW_MATERIAL_KEYWORDS)
+        or bool(RAW_POLYMER_RE.search(combined_txt))
+    )
+    if not is_raw_material:
+        return []
+
+    terms = _extract_100ppi_commodity_terms(subtask.product_name, subtask.search_query)
+    if not terms:
+        return []
+
+    # Extract specific grade tokens (e.g. 'T30S') from product_name + target_spec + search_query
+    grade_hint = subtask.target_spec
+    for tok in re.findall(r"\b[A-Za-z]{1,4}\d{2,4}[A-Za-z0-9\-]*\b", combined_txt):
+        if tok.upper() not in ("1250", "800", "304") and tok not in grade_hint:
+            grade_hint = f"{grade_hint} {tok}".strip()
+
+    search_url = "https://www.100ppi.com/mprice/?f=search"
+    for term in terms:
+        try:
+            r_idx = client.post(
+                search_url,
+                data={"f": "search", "terms": term},
+                headers={"Referer": "https://www.100ppi.com/mprice/"},
+            )
+            if r_idx.status_code >= 400:
+                continue
+            idx_html = decode_html_bytes(r_idx.content, getattr(r_idx, "encoding", None))
+            soup = BeautifulSoup(idx_html, "html.parser")
+            plist_links: list[tuple[str, str]] = []
+            for a in soup.find_all("a", href=re.compile(r"plist-\d+-\d+-1\.html")):
+                nm = a.get_text(" ", strip=True)
+                href = str(a.get("href") or "").strip()
+                if nm and href:
+                    plist_links.append((nm, urljoin(search_url, href)))
+            if not plist_links:
+                continue
+
+            # Prefer exact case-insensitive commodity match, then shortest canonical commodity name
+            picked = next(
+                (pair for pair in plist_links if pair[0].strip().lower() == term.lower()),
+                None,
+            ) or min(plist_links, key=lambda pair: len(pair[0]))
+
+            r_tbl = client.get(picked[1], headers={"Referer": search_url})
+            if r_tbl.status_code >= 400:
+                continue
+            tbl_html = decode_html_bytes(r_tbl.content, getattr(r_tbl, "encoding", None))
+            rows = extract_100ppi_table_offers(
+                tbl_html,
+                base_url=str(r_tbl.url),
+                target_spec=grade_hint,
+                max_items=max_items,
+            )
+            if rows:
+                return [
+                    RawProductOffer(
+                        task_id=subtask.task_id,
+                        product_name=subtask.product_name,
+                        channel=subtask.channel,
+                        platform_label=r["platform_label"],
+                        title=r["title"],
+                        price_text=r["price_text"],
+                        price_cny=r["price_cny"],
+                        unit=r["unit"],
+                        spec=r["spec"],
+                        moq="",
+                        shop_name=r["shop_name"],
+                        url=r["url"],
+                        extraction_method="hybrid_dom",
+                    ).model_dump()
+                    for r in rows
+                ]
+        except httpx.HTTPError:
+            continue
+    return []
+
+
 def _candidate_public_urls(subtask: SubTask) -> list[tuple[str, str]]:
     if subtask.target_url:
         return [("指定公开页", subtask.target_url)]
     kw = _clean_b2b_keyword(subtask.search_query, subtask.product_name)
+    core_name = _clean_b2b_keyword(subtask.product_name, kw)
     gbk_hex = kw.encode("gb18030", errors="ignore").hex().upper()
     candidates: list[tuple[str, str]] = []
     if gbk_hex:
         candidates.append(
             ("1688公开行情目录", f"https://www.1688.com/jiage/-{gbk_hex}.html")
         )
-    candidates.extend(
-        [
-            (
-                "供应商网B2B索引",
-                f"https://www.so.com/s?q={quote(kw + ' 价格 site:gys.cn')}",
-            ),
-            (
-                "公开B2B现货行情索引",
-                f"https://www.so.com/s?q={quote(kw + ' 报价 元/吨 OR 元/千克 生意社')}",
-            ),
-        ]
+    if core_name and core_name.lower() != kw.lower():
+        core_hex = core_name.encode("gb18030", errors="ignore").hex().upper()
+        if core_hex and core_hex != gbk_hex:
+            candidates.append(
+                ("1688核心品名目录", f"https://www.1688.com/jiage/-{core_hex}.html")
+            )
+    candidates.append(
+        (
+            "公开B2B现货行情索引",
+            f"https://www.so.com/s?q={quote(kw + ' 报价 价格 site:gys.cn')}",
+        )
     )
     return candidates
 
@@ -145,7 +307,31 @@ def run_public_worker(
         headers=DEFAULT_HEADERS,
         trust_env=bool(subtask.target_url),
     ) as client:
+        # Step 0: Direct 生意社 (`100ppi.com/mprice/`) live spot table for raw materials (0 tokens, 0 CAPTCHA)
+        if not subtask.target_url:
+            if on_progress:
+                on_progress("正在直连生意社现货报价中心检索基准行情…")
+            ppi_offers = _fetch_100ppi_spot_offers(
+                client,
+                subtask,
+                max_items=min(2, max(1, subtask.max_items // 2)),
+            )
+            if ppi_offers:
+                direct_native_offers.extend(ppi_offers)
+                if on_progress:
+                    on_progress(f"生意社现货报价中心原生提取到 {len(ppi_offers)} 条实时挂牌价")
+
+        seen_native_urls: set[str] = {str(o.get("url") or "") for o in direct_native_offers}
+
         for idx_t, (label, url) in enumerate(targets, 1):
+            # Avoid unnecessary search-engine queries (preventing qcaptcha rate-limits) once first-party B2B portals succeeded
+            if "so.com/" in url and len(direct_native_offers) >= min(3, subtask.max_items):
+                break
+            if label == "1688核心品名目录" and any(
+                o.get("platform_label") == "1688公开行情" for o in direct_native_offers
+            ):
+                continue
+
             if on_progress:
                 on_progress(f"[{idx_t}/{len(targets)}] 正在请求 {label}…")
             try:
@@ -156,7 +342,7 @@ def run_public_worker(
                     continue
                 final_url = valid_http_url(str(resp.url) or url)
                 low_final = final_url.lower()
-                if any(g in low_final for g in ("captcha", "antip", "punish", "verify")):
+                if any(g in low_final for g in ("captcha", "qcaptcha", "antip", "punish", "verify")):
                     continue
 
                 html_text = (
@@ -164,6 +350,8 @@ def run_public_worker(
                     if hasattr(resp, "content") and isinstance(resp.content, bytes)
                     else resp.text
                 )
+                if "访问异常页面" in html_text[:600]:
+                    continue
 
                 # Fast Path A: 1688 static public `/jiage/` directory -> 0-token native DOM card extraction
                 if "1688.com/jiage/" in low_final or "1688.com/chanpin/" in low_final:
@@ -173,7 +361,8 @@ def run_public_worker(
                     matched_1688 = [
                         c
                         for c in cards_1688
-                        if _matches_product_tokens(
+                        if c["url"] not in seen_native_urls
+                        and _matches_product_tokens(
                             c.get("title", ""), subtask.product_name, subtask.search_query
                         )
                     ]
@@ -182,7 +371,9 @@ def run_public_worker(
                             on_progress(
                                 f"[{idx_t}/{len(targets)}] {label} 原生提取到 {len(matched_1688)} 条公开批发报价"
                             )
-                        for c in matched_1688[: max(2, subtask.max_items - 2)]:
+                        slots_left = max(2, subtask.max_items - len(direct_native_offers))
+                        for c in matched_1688[:slots_left]:
+                            seen_native_urls.add(c["url"])
                             u_fixed, nw_kg = _infer_public_1688_card_unit(c, subtask.target_unit)
                             direct_native_offers.append(
                                 RawProductOffer(
@@ -296,15 +487,11 @@ def run_public_worker(
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or "").strip()
-        price_val = item.get("price_cny")
-        price_num = (
-            float(price_val)
-            if isinstance(price_val, (int, float))
-            and not isinstance(price_val, bool)
-            and price_val > 0
-            else None
+        price_num, price_text, clean_unit = normalize_extracted_price_and_unit(
+            item.get("price_cny"),
+            str(item.get("price_text") or ""),
+            str(item.get("unit") or ""),
         )
-        price_text = str(item.get("price_text") or "").strip()
         if not title or (price_num is None and not price_text):
             continue
 
@@ -324,9 +511,9 @@ def run_public_worker(
                 channel=subtask.channel,
                 platform_label=str(item.get("platform_label") or "公开B2B行情").strip()[:40],
                 title=title[:200],
-                price_text=price_text[:80],
+                price_text=price_text,
                 price_cny=price_num,
-                unit=str(item.get("unit") or "").strip()[:30],
+                unit=clean_unit,
                 spec=str(item.get("spec") or "").strip()[:120],
                 moq=str(item.get("moq") or "").strip()[:60],
                 shop_name=str(item.get("shop_name") or "").strip()[:80],

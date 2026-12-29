@@ -55,25 +55,47 @@ def is_inspectable_detail_url(url: str) -> bool:
     return any(p in low for p in DETAIL_URL_PATTERNS)
 
 
+def _url_required_browser_channel(url: str) -> str:
+    low = (url or "").lower()
+    if "1688.com/offer/" in low:
+        return "browser_1688"
+    if "item.jd.com/" in low:
+        return "browser_jd"
+    if "taobao.com/item.htm" in low or "tmall.com/item.htm" in low:
+        return "browser_taobao"
+    return ""
+
+
 def select_detail_candidates(
     raw_offers: list[dict[str, Any]],
     *,
     already_inspected: set[str],
     max_per_product: int = 2,
+    enabled_channels: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Select top candidate detail URLs per product for Stage-2 SKU/tier deep inspection."""
     by_prod: dict[str, list[dict[str, Any]]] = {}
     seen_urls = set(already_inspected)
+    enabled_set = set(enabled_channels or [])
+    has_explicit_browser_selection = any(c.startswith("browser_") for c in enabled_set)
 
     for offer in raw_offers:
         url = str(offer.get("url") or "").strip()
         if not url or url in seen_urls or offer.get("detail_enriched"):
             continue
-        # Only inspect browser-channel offers or 1688/JD/Taobao detail URLs
         ch = str(offer.get("channel") or "")
         if not (ch.startswith("browser_") or is_inspectable_detail_url(url)):
             continue
-        if not is_inspectable_detail_url(url) and not ch == "direct_url":
+        if not is_inspectable_detail_url(url) and ch != "direct_url":
+            continue
+        # Do not pop open an unrequested login-gated platform (e.g. 1688 when user only checked JD!)
+        req_browser_ch = _url_required_browser_channel(url)
+        if (
+            has_explicit_browser_selection
+            and ch != "direct_url"
+            and req_browser_ch
+            and req_browser_ch not in enabled_set
+        ):
             continue
         seen_urls.add(url)
         by_prod.setdefault(str(offer.get("product_name") or ""), []).append(offer)
